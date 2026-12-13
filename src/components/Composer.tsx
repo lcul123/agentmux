@@ -10,10 +10,8 @@ export function Composer({ state }: { state: AppState }) {
       <div className="composer-head">
         <span className="tag">{on ? state.compose.tag : 'COMPOSE'}</span>
         <span>{on ? state.agents.find((agent) => agent.id === state.activeAgentId)?.name : 'idle'}</span>
-        {state.compose.jumpNextOnSend && on ? <span className="dim">jumps on send</span> : null}
-        {state.compose.broadcastTarget && on ? (
-          <span className="dim">→ {state.compose.broadcastTarget}</span>
-        ) : null}
+        {on && state.compose.jumpNextOnSend ? <span className="dim">jumps on send</span> : null}
+        {on && state.compose.broadcastTarget ? <span className="dim">→ {state.compose.broadcastTarget}</span> : null}
       </div>
       {on && state.compose.quote ? <pre className="quote">{state.compose.quote}</pre> : null}
       {on ? <CursorText text={state.compose.text} cursor={state.compose.cursor} /> : null}
@@ -28,8 +26,8 @@ export function Composer({ state }: { state: AppState }) {
       ) : null}
       <div className="composer-hint">
         {on
-          ? 'Enter send · S-Enter newline · Tab complete · Esc cancel'
-          : 'i prompt · a reply · o prompt then next waiting agent'}
+          ? 'Enter send · S-Enter newline · Tab completes @agent #mission ^constraint · Esc cancel'
+          : 'i direct · a respond · o respond then next decision · r steer'}
       </div>
     </div>
   );

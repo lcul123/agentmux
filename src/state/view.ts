@@ -1,43 +1,114 @@
-import type { ActionLogEntry, ActionType, Agent, AppState, Turn } from '../types';
-import { isWaiting } from '../status';
+import type { ActionType, AgentNode, AppState, Turn, Zoom } from '../types';
 
-export const CONTEXT_FILES = [
-  'auth.ts',
-  'session.ts',
-  'middleware.ts',
-  'schema.sql',
-  'migrations/004_sessions.sql',
-  'api.spec.ts',
-  'session.refresh.spec.ts',
-  'Button.tsx',
-  'MessageList.tsx',
-  'types.ts',
+export const CONSTRAINT_CATALOG = [
+  'No breaking API changes',
+  'Keep p99 < 40ms',
+  'No data loss on replay',
+  'Ship behind a flag',
+  'No read outage',
+  'Budget +200ms p99',
 ];
 
-export const CONTEXT_CMDS = ['test', 'lint', 'typecheck', 'fmt', 'commit'];
-
-const SAVINGS: Partial<Record<ActionType, number>> = {
-  approve: 22,
-  reject: 16,
-  steer: 14,
-  snippet: 54,
-  repeat: 46,
-  yank: 12,
-  pipe: 38,
-  fork: 30,
-  broadcast: 34,
-  'attention-jump': 11,
-  prompt: 8,
-  quote: 20,
-  stop: 8,
-};
-
-export function roster(state: AppState): Agent[] {
-  return state.agents.filter((agent) => !agent.archived).sort((a, b) => a.slot - b.slot);
+export function agentById(state: AppState, id: string | null | undefined): AgentNode | undefined {
+  if (!id) return undefined;
+  return state.agents.find((agent) => agent.id === id);
 }
 
-export function waitingAgents(state: AppState): Agent[] {
-  return roster(state).filter((agent) => isWaiting(agent.status));
+export function childrenOf(state: AppState, id: string): AgentNode[] {
+  return state.agents
+    .filter((agent) => agent.parentId === id && !agent.archived)
+    .sort((a, b) => a.born - b.born);
+}
+
+export function ancestorsOf(state: AppState, id: string): AgentNode[] {
+  const chain: AgentNode[] = [];
+  let current = agentById(state, id);
+  while (current?.parentId) {
+    const parent = agentById(state, current.parentId);
+    if (!parent) break;
+    chain.unshift(parent);
+    current = parent;
+  }
+  return chain;
+}
+
+export function missionRoot(state: AppState, id: string): AgentNode | undefined {
+  let current = agentById(state, id);
+  while (current?.parentId) current = agentById(state, current.parentId);
+  return current;
+}
+
+export function subtreeIds(state: AppState, id: string): string[] {
+  const ids = [id];
+  for (const child of childrenOf(state, id)) ids.push(...subtreeIds(state, child.id));
+  return ids;
+}
+
+export function constraintsOf(state: AppState, id: string): string[] {
+  const own = agentById(state, id)?.ownConstraints ?? [];
+  const inherited = ancestorsOf(state, id).flatMap((agent) => agent.ownConstraints);
+  return [...inherited, ...own];
+}
+
+export function needsDecision(state: AppState, agent: AgentNode): boolean {
+  if (agent.archived || agent.paused) return false;
+  if (agent.phase === 'BLOCKED') return true;
+  return state.turns.some((turn) => turn.agentId === agent.id && turn.decision && !turn.decision.resolved);
+}
+
+export interface TreeRow {
+  agent: AgentNode;
+  depth: number;
+  hasKids: boolean;
+  guide: string;
+  progressLabel: string;
+}
+
+function walk(
+  state: AppState,
+  node: AgentNode,
+  depth: number,
+  ancestorLast: boolean[],
+  rows: TreeRow[],
+  ignoreFold: boolean,
+): void {
+  const kids = childrenOf(state, node.id);
+  const done = kids.filter((child) => child.phase === 'COMPLETE').length;
+  rows.push({
+    agent: node,
+    depth,
+    hasKids: kids.length > 0,
+    guide: depth === 0 ? '' : guideFor(ancestorLast),
+    progressLabel: kids.length > 0 ? `${node.progress}% · ${done}/${kids.length}` : `${node.progress}%`,
+  });
+  if (!ignoreFold && node.folded) return;
+  kids.forEach((child, index) => {
+    walk(state, child, depth + 1, [...ancestorLast, index === kids.length - 1], rows, ignoreFold);
+  });
+}
+
+function guideFor(flags: boolean[]): string {
+  if (flags.length === 0) return '';
+  let guide = '';
+  for (let i = 0; i < flags.length - 1; i += 1) guide += flags[i] ? '   ' : '│  ';
+  guide += flags[flags.length - 1] ? '└─ ' : '├─ ';
+  return guide;
+}
+
+export function treeRows(state: AppState, ignoreFold = false): TreeRow[] {
+  const roots = state.agents
+    .filter((agent) => !agent.parentId && !agent.archived)
+    .sort((a, b) => (a.slot ?? 99) - (b.slot ?? 99) || a.born - b.born);
+  const rows: TreeRow[] = [];
+  roots.forEach((root, index) => walk(state, root, 0, [index === roots.length - 1], rows, ignoreFold));
+  return rows;
+}
+
+export function breadcrumb(state: AppState, id: string): string {
+  const names = [...ancestorsOf(state, id).map((agent) => agent.name)];
+  const self = agentById(state, id);
+  if (self) names.push(self.name);
+  return names.join(' › ');
 }
 
 export function activeFilter(state: AppState): string {
@@ -48,10 +119,14 @@ export function visibleTurns(state: AppState): Turn[] {
   const filter = activeFilter(state).trim().toLowerCase();
   return state.turns.filter((turn) => {
     if (turn.agentId !== state.activeAgentId) return false;
+    if (turn.level > state.zoom) return false;
     if (!filter) return true;
-    const blob = `${turn.title}\n${turn.body}\n${turn.tag ?? ''}\n${turn.diff?.file ?? ''}`.toLowerCase();
-    return blob.includes(filter);
+    return `${turn.title}\n${turn.body}\n${turn.tag ?? ''}`.toLowerCase().includes(filter);
   });
+}
+
+export function hiddenByZoom(state: AppState): number {
+  return state.turns.filter((turn) => turn.agentId === state.activeAgentId && turn.level > state.zoom).length;
 }
 
 export function selectionIds(state: AppState): string[] {
@@ -66,100 +141,87 @@ export function selectionIds(state: AppState): string[] {
 
 export function tokenAt(text: string, cursor: number): { start: number; token: string } | null {
   const left = text.slice(0, cursor);
-  const match = left.match(/(^|\s)([@#!][^\s]*)$/);
+  const match = left.match(/(^|\s)([@#^][^\s]*)$/);
   const token = match?.[2];
   if (!token) return null;
   return { start: cursor - token.length, token };
 }
 
-export function suggestions(token: string, agents: readonly Agent[]): string[] {
+export function suggestions(token: string, state: AppState): string[] {
   const query = token.slice(1).toLowerCase();
   if (token.startsWith('@')) {
-    return CONTEXT_FILES.filter((file) => file.toLowerCase().includes(query)).map((file) => `@${file}`);
+    return state.agents
+      .filter((agent) => !agent.archived && agent.name.toLowerCase().includes(query))
+      .map((agent) => `@${agent.name}`)
+      .slice(0, 8);
   }
   if (token.startsWith('#')) {
-    return agents
-      .filter((agent) => !agent.archived && agent.name.toLowerCase().includes(query))
-      .map((agent) => `#${agent.name}`);
+    return state.agents
+      .filter((agent) => !agent.parentId && !agent.archived && agent.name.toLowerCase().includes(query))
+      .map((agent) => `#${agent.name}`)
+      .slice(0, 8);
   }
-  if (token.startsWith('!')) {
-    return CONTEXT_CMDS.filter((cmd) => cmd.includes(query)).map((cmd) => `!${cmd}`);
+  if (token.startsWith('^')) {
+    const live = state.agents.flatMap((agent) => agent.ownConstraints);
+    const pool = [...new Set([...CONSTRAINT_CATALOG, ...live])];
+    return pool
+      .filter((item) => item.toLowerCase().includes(query))
+      .map((item) => `^${item.replace(/\s+/g, '-')}`)
+      .slice(0, 8);
   }
   return [];
 }
 
-export interface Completion {
-  start: number;
-  items: string[];
-  index: number;
-  token: string;
-}
-
-export function completionOf(state: AppState): Completion | null {
+export function completionOf(state: AppState): { start: number; items: string[]; index: number; token: string } | null {
   if (state.mode !== 'COMPOSE') return null;
   const token = tokenAt(state.compose.text, state.compose.cursor);
   if (!token) return null;
-  const items = suggestions(token.token, state.agents).slice(0, 8);
-  if (!items.length) return null;
-  const index =
-    state.compose.acToken === token.token ? state.compose.acIndex % items.length : 0;
+  const items = suggestions(token.token, state);
+  if (items.length === 0) return null;
+  const index = state.compose.acToken === token.token ? state.compose.acIndex % items.length : 0;
   return { start: token.start, items, index, token: token.token };
 }
 
-export interface Metrics {
-  elapsedMs: number;
-  chords: number;
-  perMin: number;
-  avgTriage: number | null;
-  saved: number;
-  keystrokes: number;
-  waiting: number;
-}
+const SAVINGS: Partial<Record<ActionType, number>> = {
+  decide: 28,
+  steer: 16,
+  constraint: 22,
+  autonomy: 10,
+  pause: 8,
+  yank: 12,
+  pipe: 36,
+  fork: 30,
+  mission: 24,
+  broadcast: 32,
+  'attention-jump': 12,
+  'parent-jump': 8,
+  'child-jump': 8,
+  zoom: 6,
+  critique: 14,
+  prompt: 8,
+};
 
-export function metrics(state: AppState): Metrics {
+export function metrics(state: AppState) {
   const elapsedMs = Math.max(0, state.now - state.startedAt);
   const chords = state.actionLog.filter((entry) => entry.type !== 'undo').length;
   const perMin = elapsedMs < 400 ? 0 : chords / (elapsedMs / 60000);
-  const avgTriage = state.triageLatencies.length
-    ? state.triageLatencies.reduce((sum, value) => sum + value, 0) / state.triageLatencies.length
+  const avgDecision = state.decisionLatencies.length
+    ? state.decisionLatencies.reduce((sum, value) => sum + value, 0) / state.decisionLatencies.length
     : null;
   const saved = state.actionLog.reduce((sum, entry) => sum + (SAVINGS[entry.type] ?? 0), 0);
+  const decisions = state.actionLog.filter((entry) => entry.type === 'decide').length;
+  const zooms = state.actionLog.filter((entry) => entry.type === 'zoom').length;
   return {
     elapsedMs,
     chords,
     perMin,
-    avgTriage,
+    avgDecision,
     saved,
     keystrokes: state.keystrokes.length,
-    waiting: waitingAgents(state).length,
+    decisions,
+    zooms,
+    waiting: state.agents.filter((agent) => needsDecision(state, agent)).length,
   };
-}
-
-export function sessionSummary(state: AppState): string {
-  const stats = metrics(state);
-  const counts = new Map<string, number>();
-  for (const entry of state.actionLog) {
-    const key =
-      entry.type === 'snippet' && entry.snippetId ? `snippet ${entry.snippetId}` : entry.type;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  const top = [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-    .map(([name, count]) => `${name}×${count}`)
-    .join(', ');
-  const lines = [
-    'agentmux session',
-    `practice: ${state.practice}${state.drillId ? ` drill ${state.drillId}` : ''}`,
-    `pace: ${state.pace}`,
-    `keystrokes: ${stats.keystrokes}`,
-    `chords: ${stats.chords}  (${stats.perMin.toFixed(1)}/min)`,
-    `estimated keystrokes saved: ${stats.saved}`,
-    `avg triage: ${stats.avgTriage == null ? '—' : formatMs(stats.avgTriage)}`,
-    `top commands: ${top || '—'}`,
-    `notes: ${state.notes.trim() || '(none)'}`,
-  ];
-  return lines.join('\n');
 }
 
 export function formatMs(ms: number): string {
@@ -169,11 +231,28 @@ export function formatMs(ms: number): string {
 
 export function formatClock(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}:${s.toString().padStart(2, '0')}`;
+  return `${Math.floor(total / 60)}:${(total % 60).toString().padStart(2, '0')}`;
 }
 
-export function countOf(log: readonly ActionLogEntry[], type: ActionLogEntry['type']): number {
-  return log.filter((entry) => entry.type === type).length;
+export function sessionSummary(state: AppState): string {
+  const stats = metrics(state);
+  return [
+    'agentmux session',
+    `practice: ${state.practice}${state.drillId ? ` drill ${state.drillId}` : ''}`,
+    `zoom: ${state.zoom}`,
+    `pace: ${state.pace}`,
+    `keystrokes: ${stats.keystrokes}`,
+    `chords: ${stats.chords} (${stats.perMin.toFixed(1)}/min)`,
+    `decisions: ${stats.decisions}`,
+    `avg decision: ${stats.avgDecision == null ? '—' : formatMs(stats.avgDecision)}`,
+    `zoom changes: ${stats.zooms}`,
+    `estimated keystrokes saved: ${stats.saved}`,
+    `notes: ${state.notes.trim() || '(none)'}`,
+  ].join('\n');
+}
+
+export function clampZoom(level: number): Zoom {
+  if (level <= 1) return 1;
+  if (level >= 3) return 3;
+  return 2;
 }

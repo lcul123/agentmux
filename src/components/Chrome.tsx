@@ -2,15 +2,15 @@ import type { Dispatch } from 'react';
 import { COMMANDS, BINDINGS } from '../keymap/bindings';
 import { displayKey } from '../keyboard';
 import { drillById, drillStatus, DRILLS } from '../drills/logic';
-import { formatClock, formatMs, metrics, waitingAgents } from '../state/view';
+import { formatClock, formatMs, metrics, needsDecision } from '../state/view';
 import type { AppEvent, AppState, HelpGroup } from '../types';
 import { CursorText, hold } from './bits';
 
-const GROUPS: HelpGroup[] = ['Modes', 'Motions', 'Agents', 'Verbs', 'Snippets', 'Select', 'Meta'];
+const GROUPS: HelpGroup[] = ['Motions', 'Fleet', 'Decisions', 'Direct', 'Zoom', 'Modes', 'Select', 'Meta'];
 
 export function Statusline({ state, dispatch }: { state: AppState; dispatch: Dispatch<AppEvent> }) {
   const agent = state.agents.find((item) => item.id === state.activeAgentId);
-  const waiting = waitingAgents(state).length;
+  const waiting = state.agents.filter((agent) => needsDecision(state, agent)).length;
   const reg = state.registers[0];
   return (
     <footer className="statusline" data-testid="statusline">
@@ -18,10 +18,10 @@ export function Statusline({ state, dispatch }: { state: AppState; dispatch: Dis
         {state.mode}
       </span>
       <span className="status-agent" data-testid="active-agent">
-        {agent ? `${agent.slot}:${agent.name}` : '—'}
+        {agent ? `${agent.slot ? `${agent.slot}:` : ''}${agent.name}` : '—'}
       </span>
       <span className="status-wait" data-testid="waiting-count">
-        {waiting} waiting
+        {waiting} decisions
       </span>
       <span className={`showcmd${state.pendingKeys.length ? ' pending' : ''}`} data-testid="showcmd">
         {state.showcmd}
@@ -78,16 +78,16 @@ export function WhichKey({ state }: { state: AppState }) {
 
 function idleHints(mode: AppState['mode']): [string, string][] {
   if (mode === 'COMPOSE') return [['Enter', 'send'], ['S-Enter', 'newline'], ['Tab', 'complete'], ['Esc', 'cancel']];
-  if (mode === 'SELECT') return [['j/k', 'extend'], ['c', 'critique'], ['Y', 'yank'], ['f', 'fork'], ['y', 'approve'], ['Esc', 'cancel']];
+  if (mode === 'SELECT') return [['j/k', 'extend'], ['c', 'critique'], ['Y', 'yank'], ['f', 'delegate'], ['Esc', 'cancel']];
   if (mode === 'COMMAND') return [['Enter', 'run'], ['Tab', 'complete'], ['Esc', 'cancel']];
   if (mode === 'SEARCH') return [['type', 'filter'], ['Enter', 'keep'], ['Esc', 'clear']];
   return [
-    ['j/k', 'move'],
-    ['Space', 'next waiting'],
-    ['1-9', 'agent'],
-    ['i a o', 'compose'],
-    ['y', 'approve'],
-    ['s', 'snippets'],
+    ['j/k', 'stream'],
+    ['J/K', 'fleet'],
+    ['Space', 'next decision'],
+    ['i', 'direct'],
+    ['r', 'steer'],
+    ['zr', 'zoom'],
     ['?', 'keys'],
   ];
 }
@@ -134,21 +134,21 @@ function Cheatsheet({ dispatch }: { dispatch: Dispatch<AppEvent> }) {
         </div>
         <div className="modes">
           <span className="mode-chip">NORMAL orchestrate</span>
-          <span className="mode-chip">COMPOSE talk</span>
-          <span className="mode-chip">SELECT quote a range</span>
+          <span className="mode-chip">COMPOSE direct</span>
+          <span className="mode-chip">SELECT quote signals</span>
           <span className="mode-chip">COMMAND : verbs</span>
         </div>
         <div className="help-grid">
           {GROUPS.map((group) => (
             <section key={group} className="help-group">
               <h3>{group.toUpperCase()}</h3>
-              {group === 'Agents' ? (
+              {group === 'Fleet' ? (
                 <div className="help-row">
                   <span className="help-keys">1-9</span>
-                  <span>jump to that agent</span>
+                  <span>jump to that mission</span>
                 </div>
               ) : null}
-              {BINDINGS.filter((binding) => binding.group === group && binding.action !== 'agent.goto').map((binding) => (
+              {BINDINGS.filter((binding) => binding.group === group && binding.action !== 'mission.goto').map((binding) => (
                 <div className="help-row" key={binding.keys.join('') + binding.modes.join('') + binding.action}>
                   <span className="help-keys">{binding.keys.map(displayKey).join('')}</span>
                   <span>
@@ -239,7 +239,7 @@ function DrillComplete({ state, dispatch }: { state: AppState; dispatch: Dispatc
         </div>
         <p className="fine">
           Saved counts the navigation a chat thread would have spent: approvals, snippets, pipes, and jumps. The words you
-          still typed are not deducted twice. Average triage {stats.avgTriage == null ? '—' : formatMs(stats.avgTriage)}.
+          still typed are not deducted twice. Average decision {stats.avgDecision == null ? '—' : formatMs(stats.avgDecision)}.
         </p>
       </div>
     </div>

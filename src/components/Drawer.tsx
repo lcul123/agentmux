@@ -1,18 +1,16 @@
 import type { Dispatch } from 'react';
-import type { AppEvent, AppState, DrawerTab } from '../types';
 import { displayKey } from '../keyboard';
+import type { AppEvent, AppState, DrawerTab } from '../types';
 import { formatClock, formatMs, metrics } from '../state/view';
-import { DiffBlock, hold } from './bits';
+import { hold } from './bits';
 
 const TABS: { id: DrawerTab; label: string }[] = [
-  { id: 'diff', label: 'DIFF' },
+  { id: 'pulse', label: 'PULSE' },
   { id: 'registers', label: 'REG' },
-  { id: 'metrics', label: 'METRICS' },
-  { id: 'notes', label: 'NOTES' },
+  { id: 'telemetry', label: 'TELEMETRY' },
 ];
 
 export function Drawer({ state, dispatch }: { state: AppState; dispatch: Dispatch<AppEvent> }) {
-  const turn = state.turns.find((item) => item.id === state.focusTurnId);
   const stats = metrics(state);
   return (
     <aside className="pane pane-drawer" data-testid="drawer">
@@ -33,16 +31,27 @@ export function Drawer({ state, dispatch }: { state: AppState; dispatch: Dispatc
         </span>
       </div>
       <div className="drawer-body">
-        {state.drawerTab === 'diff' ? (
-          turn?.diff ? (
-            <DiffBlock diff={turn.diff} />
+        {state.drawerTab === 'pulse' ? (
+          state.pulse.length === 0 ? (
+            <p className="dim">The fleet is quiet.</p>
           ) : (
-            <pre className="turn-body">{turn ? `${turn.title}\n\n${turn.body}` : 'No focused turn.'}</pre>
+            state.pulse.map((event, index) => (
+              <button
+                key={event.id}
+                type="button"
+                className={index === state.pulseIndex ? 'pulse on' : 'pulse'}
+                onMouseDown={hold}
+                onClick={() => dispatch({ type: 'GOTO', agentId: event.agentId, now: Date.now() })}
+              >
+                <span className={`kind kind-${event.kind}`}>{event.kind}</span>
+                <span>{event.text}</span>
+              </button>
+            ))
           )
         ) : null}
         {state.drawerTab === 'registers' ? (
           state.registers.length === 0 ? (
-            <p className="dim">Register empty. Y yanks the focused turn.</p>
+            <p className="dim">Register empty. Y yanks the focused signal.</p>
           ) : (
             state.registers.map((item) => (
               <article key={item.id} className="reg">
@@ -55,30 +64,23 @@ export function Drawer({ state, dispatch }: { state: AppState; dispatch: Dispatc
             ))
           )
         ) : null}
-        {state.drawerTab === 'metrics' ? (
+        {state.drawerTab === 'telemetry' ? (
           <>
             <div className="metrics">
+              <Stat label="decisions" value={String(stats.decisions)} />
               <Stat label="waiting" value={String(stats.waiting)} />
               <Stat label="keystrokes" value={String(stats.keystrokes)} />
               <Stat label="chords/min" value={stats.perMin.toFixed(1)} />
-              <Stat label="saved" value={String(stats.saved)} />
-              <Stat label="triage" value={stats.avgTriage == null ? '—' : formatMs(stats.avgTriage)} />
+              <Stat label="decision" value={stats.avgDecision == null ? '—' : formatMs(stats.avgDecision)} />
               <Stat label="elapsed" value={formatClock(stats.elapsedMs)} />
             </div>
             <p className="fine">
-              Saved is a rough estimate against typing the same directive in a chat thread: snippet 54, repeat 46, pipe
-              38, broadcast 34, fork 30, approve 22, quote 20, reject 16, steer 14, yank 12, attention jump 11.
+              Saved is a rough count of navigation a chat thread would have spent on the same decision, steer, pipe, or
+              jump. Zoom changes this session: {stats.zooms}.
             </p>
             <div className="tape" data-testid="keystroke-tape">
-              {state.keystrokes
-                .slice(-24)
-                .map((item) => displayKey(item.key))
-                .join(' ')}
+              {state.keystrokes.slice(-24).map((item) => displayKey(item.key)).join(' ')}
             </div>
-          </>
-        ) : null}
-        {state.drawerTab === 'notes' ? (
-          <>
             <div className="row-actions">
               <button
                 type="button"

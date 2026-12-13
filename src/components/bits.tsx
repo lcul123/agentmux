@@ -1,5 +1,3 @@
-import type { DiffHunk } from '../types';
-
 export function hold(event: { preventDefault(): void }): void {
   event.preventDefault();
 }
@@ -30,25 +28,6 @@ export function CursorText({ text, cursor }: { text: string; cursor: number }) {
       <span className="cursor-block">{ch}</span>
       {text.slice(cursor + 1)}
     </pre>
-  );
-}
-
-export function DiffBlock({ diff, limit }: { diff: DiffHunk; limit?: number }) {
-  const lines = limit ? diff.lines.slice(0, limit) : diff.lines;
-  return (
-    <div className="diff">
-      <div className="diff-file">
-        {diff.file} {diff.header}
-      </div>
-      {lines.map((line, index) => (
-        <div key={`${line.type}-${index}`} className={`diff-line ${line.type}`}>
-          {line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '} {line.text}
-        </div>
-      ))}
-      {limit && diff.lines.length > limit ? (
-        <div className="diff-line ctx">… {diff.lines.length - limit} more · d expands</div>
-      ) : null}
-    </div>
   );
 }
 

@@ -1,111 +1,104 @@
-import type { ActionId } from './actions';
+import type { ActionArgs, ActionId } from './actions';
 
 export type Mode = 'NORMAL' | 'COMPOSE' | 'SELECT' | 'COMMAND' | 'SEARCH';
 
-export type AgentStatus =
-  | 'NEEDS_INPUT'
-  | 'APPROVAL'
-  | 'RUNNING'
-  | 'ERROR'
-  | 'DONE'
-  | 'IDLE';
+export type Phase =
+  | 'PLANNING'
+  | 'DELEGATING'
+  | 'EXECUTING'
+  | 'VERIFYING'
+  | 'DECISION'
+  | 'BLOCKED'
+  | 'COMPLETE';
+
+export type Autonomy = 'AUTONOMOUS' | 'CHECKPOINT' | 'COLLABORATIVE';
+
+export type Priority = 'HIGH' | 'NORMAL' | 'BACKGROUND';
+
+export type Zoom = 1 | 2 | 3;
 
 export type Pace = 'SLOW' | 'NORMAL' | 'CHAOS' | 'PAUSED';
 
-export type DrawerTab = 'diff' | 'registers' | 'metrics' | 'notes';
+export type DrawerTab = 'pulse' | 'registers' | 'telemetry';
 
 export type DirectiveTag =
-  | 'PROMPT'
+  | 'DIRECT'
   | 'REPLY'
   | 'STEER'
-  | 'REJECT'
+  | 'DIRECTION'
+  | 'CONSTRAINT'
+  | 'CRITIQUE'
   | 'PIPE'
-  | 'BROADCAST'
-  | 'QUOTE'
-  | 'SNIPPET';
+  | 'BROADCAST';
 
-export type TurnKind =
-  | 'status'
-  | 'question'
-  | 'diff'
-  | 'approval'
-  | 'test'
-  | 'directive'
-  | 'reply'
-  | 'error'
-  | 'system';
+export type TurnKind = 'signal' | 'plan' | 'trace' | 'decision' | 'directive' | 'spawn' | 'system';
 
-export type Risk = 'low' | 'high';
-
-export type SnippetId =
-  | 'test'
-  | 'simplify'
-  | 'explain'
-  | 'commit'
-  | 'plan'
-  | 'verify';
-
-export interface DiffLine {
-  type: 'ctx' | 'add' | 'del';
-  text: string;
-}
-
-export interface DiffHunk {
-  file: string;
-  header: string;
-  lines: DiffLine[];
-}
-
-export interface Approval {
-  risk: Risk;
-  summary: string;
-  resolved?: 'approved' | 'rejected';
-}
-
-export interface TestResult {
-  name: string;
-  passed: number;
-  failed: number;
+export interface DecisionOption {
+  key: '1' | '2' | '3';
+  title: string;
   detail: string;
+  recommended?: boolean;
+}
+
+export interface Decision {
+  prompt: string;
+  options: DecisionOption[];
+  resolved?: { key: string; title: string; custom?: boolean };
 }
 
 export interface Turn {
   id: string;
   agentId: string;
+  level: Zoom;
   kind: TurnKind;
   title: string;
   body: string;
-  tag?: DirectiveTag;
-  diff?: DiffHunk;
-  approval?: Approval;
-  test?: TestResult;
   from: 'agent' | 'user' | 'system';
   at: number;
+  tag?: DirectiveTag;
+  decision?: Decision;
   liveIncoming?: boolean;
 }
 
 export type TurnDraft = Omit<Turn, 'id' | 'agentId' | 'at'>;
 
-export interface FollowUp {
-  delayMs: number;
-  status?: AgentStatus;
-  activity?: string;
-  turn?: TurnDraft;
+export interface AgentNode {
+  id: string;
+  slot: number | null;
+  parentId: string | null;
+  name: string;
+  goal: string;
+  phase: Phase;
+  progress: number;
+  intent: string;
+  autonomy: Autonomy;
+  priority: Priority;
+  paused: boolean;
+  archived: boolean;
+  folded: boolean;
+  ownConstraints: string[];
+  attentionSince: number | null;
+  epoch: number;
+  born: number;
 }
 
-export interface Agent {
+export interface SpawnSpec {
   id: string;
-  slot: number;
   name: string;
-  role: string;
-  status: AgentStatus;
-  activity: string;
-  unread: number;
-  archived: boolean;
-  task: string;
-  epoch: number;
-  pendingQuestion: string | null;
-  attentionSince: number | null;
+  goal: string;
+  intent: string;
+  phase: Phase;
+  progress: number;
+  autonomy?: Autonomy;
+  priority?: Priority;
+}
+
+export interface PulseEvent {
+  id: string;
+  at: number;
+  agentId: string;
+  kind: 'spawn' | 'complete' | 'invariant' | 'escalation' | 'constraint' | 'decision' | 'steer' | 'broadcast';
+  text: string;
 }
 
 export interface ScheduledEvent {
@@ -116,9 +109,13 @@ export interface ScheduledEvent {
   epoch: number;
   sticky: boolean;
   fired: boolean;
-  status?: AgentStatus;
-  activity?: string;
+  phase?: Phase;
+  progress?: number;
+  intent?: string;
   turn?: TurnDraft;
+  spawn?: SpawnSpec;
+  pulse?: { kind: PulseEvent['kind']; text: string };
+  parentProgress?: number;
 }
 
 export interface RegisterItem {
@@ -131,26 +128,35 @@ export interface RegisterItem {
 }
 
 export type Repeatable =
-  | { type: 'approve' }
-  | { type: 'snippet'; id: SnippetId }
+  | { type: 'pick'; key: string }
+  | { type: 'steer'; text: string }
+  | { type: 'constraint'; text: string }
   | { type: 'directive'; tag: DirectiveTag; text: string }
-  | { type: 'pipe' };
+  | { type: 'pipe' }
+  | { type: 'autonomy' }
+  | { type: 'pause' };
 
 export type ActionType =
-  | 'approve'
-  | 'reject'
+  | 'decide'
   | 'steer'
-  | 'snippet'
-  | 'repeat'
+  | 'constraint'
+  | 'autonomy'
+  | 'pause'
+  | 'priority'
   | 'yank'
   | 'pipe'
   | 'fork'
+  | 'mission'
   | 'broadcast'
-  | 'stop'
-  | 'archive'
+  | 'zoom'
+  | 'fold'
   | 'attention-jump'
+  | 'parent-jump'
+  | 'child-jump'
   | 'prompt'
-  | 'quote'
+  | 'critique'
+  | 'archive'
+  | 'repeat'
   | 'undo';
 
 export interface ActionLogEntry {
@@ -159,36 +165,46 @@ export interface ActionLogEntry {
   agentId?: string;
   targetAgentId?: string;
   sourceAgentId?: string;
-  snippetId?: SnippetId;
   text?: string;
-  turnId?: string;
-  risk?: Risk;
+  option?: string;
+  recommended?: boolean;
   liveIncoming?: boolean;
-  broadcastTarget?: 'all' | 'running';
+  custom?: boolean;
+  autonomy?: Autonomy;
+  priority?: Priority;
+  paused?: boolean;
+  subtree?: boolean;
+  level?: Zoom;
+  folded?: boolean;
+  broadcastTarget?: 'all' | 'subtree';
   of?: Repeatable['type'];
 }
 
 export interface UndoEntry {
-  kind: 'approve' | 'stop' | 'archive' | 'dismiss';
   label: string;
-  agentId?: string;
-  turnId?: string;
-  prevStatus?: AgentStatus;
-  prevActivity?: string;
-  prevAttentionSince?: number | null;
-  prevEpoch?: number;
-  prevQuestion?: string | null;
-  prevArchived?: boolean;
-  prevActiveAgentId?: string;
-  prevFocusTurnId?: string | null;
-  prevTailFollow?: boolean;
-  prevDrawerOpen?: boolean;
-  prevDrawerTab?: DrawerTab;
   addedTurnIds: string[];
   addedScheduleIds: string[];
+  addedAgentIds: string[];
   prevUnfiredIds: string[];
   logLength: number;
-  triageLength: number;
+  latencyLength: number;
+  prevActiveAgentId: string;
+  prevFocusTurnId: string | null;
+  agentSnapshots: {
+    id: string;
+    phase: Phase;
+    progress: number;
+    intent: string;
+    autonomy: Autonomy;
+    priority: Priority;
+    paused: boolean;
+    archived: boolean;
+    folded: boolean;
+    ownConstraints: string[];
+    attentionSince: number | null;
+    epoch: number;
+  }[];
+  decisionTurnId?: string;
 }
 
 export interface Keystroke {
@@ -204,8 +220,8 @@ export interface ComposeState {
   quote: string | null;
   quoteTitle: string | null;
   jumpNextOnSend: boolean;
-  broadcastTarget: 'all' | 'running' | null;
-  pendingApprovalTurnId: string | null;
+  broadcastTarget: 'all' | 'subtree' | null;
+  pendingDecisionTurnId: string | null;
   acIndex: number;
   acToken: string;
 }
@@ -215,17 +231,39 @@ export interface WhichHint {
   label: string;
 }
 
+export type HelpGroup =
+  | 'Motions'
+  | 'Fleet'
+  | 'Decisions'
+  | 'Direct'
+  | 'Zoom'
+  | 'Modes'
+  | 'Select'
+  | 'Meta';
+
+export interface Binding {
+  keys: string[];
+  action: ActionId;
+  label: string;
+  modes: Mode[];
+  group: HelpGroup;
+  args?: ActionArgs;
+  detail?: string;
+}
+
 export interface AppState {
   mode: Mode;
-  agents: Agent[];
+  agents: AgentNode[];
   turns: Turn[];
+  pulse: PulseEvent[];
+  pulseIndex: number;
   scheduled: ScheduledEvent[];
   activeAgentId: string;
   focusTurnId: string | null;
-  tailFollow: boolean;
   selectAnchorId: string | null;
   selectHeadId: string | null;
   selectLinewise: boolean;
+  zoom: Zoom;
   compose: ComposeState;
   command: string;
   commandCursor: number;
@@ -258,20 +296,24 @@ export interface AppState {
   actionLog: ActionLogEntry[];
   statusMessage: string;
   nextId: number;
+  nextBorn: number;
   startedAt: number;
   now: number;
-  triageLatencies: number[];
+  decisionLatencies: number[];
   copyRequest: string | null;
 }
 
 export interface WorldSeed {
-  agents: Agent[];
+  agents: AgentNode[];
   turns: Turn[];
+  pulse: PulseEvent[];
   scheduled: ScheduledEvent[];
   activeAgentId: string;
   focusTurnId: string | null;
   nextId: number;
+  nextBorn: number;
   pace: Pace;
+  zoom?: Zoom;
 }
 
 export type AppEvent =
@@ -280,30 +322,11 @@ export type AppEvent =
   | { type: 'RESOLVE_PENDING'; now: number }
   | { type: 'PASTE'; text: string; now: number }
   | { type: 'FOCUS_TURN'; turnId: string; now: number }
+  | { type: 'GOTO'; agentId: string; now: number }
   | { type: 'NOTES'; text: string }
   | { type: 'NOTES_FOCUS'; focused: boolean }
   | { type: 'NOTES_ARM_CONSUMED' }
   | { type: 'CONSUME_COPY'; ok: boolean }
   | { type: 'PACE_CYCLE'; now: number }
   | { type: 'COMMAND'; line: string; now: number }
-  | { type: 'DRAWER'; tab: DrawerTab | null; now: number }
-  | { type: 'GOTO'; agentId: string; now: number };
-
-export type HelpGroup =
-  | 'Motions'
-  | 'Agents'
-  | 'Verbs'
-  | 'Snippets'
-  | 'Modes'
-  | 'Select'
-  | 'Meta';
-
-export interface Binding {
-  keys: string[];
-  action: ActionId;
-  label: string;
-  modes: Mode[];
-  group: HelpGroup;
-  args?: { slot?: number };
-  detail?: string;
-}
+  | { type: 'DRAWER'; tab: DrawerTab | null; now: number };

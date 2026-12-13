@@ -1,38 +1,39 @@
 import type { ActionArgs, ActionId } from '../actions';
 import { drillById, drillStatus } from '../drills/logic';
-import { feedKey, resolveAmbiguous } from '../keymap/engine';
 import { BINDINGS } from '../keymap/bindings';
-import { isWaiting } from '../status';
+import { feedKey, resolveAmbiguous } from '../keymap/engine';
 import { advance } from '../sim/advance';
-import {
-  approvalReply,
-  broadcastReply,
-  directiveReply,
-  snippetIdFromAction,
-  snippetReply,
-  SNIPPET_TEXT,
-} from '../sim/respond';
-import { quoteTurn, registerBody } from '../sim/text';
+import { decisionReply, directiveReply } from '../sim/respond';
+import { quoteTurn } from '../sim/text';
 import { buildDrill, buildFreeplay } from '../sim/world';
+import { nextAutonomy, nextPriority } from '../status';
 import type {
-  ActionType,
-  Agent,
+  AgentNode,
   AppEvent,
   AppState,
   ComposeState,
+  DecisionOption,
   DirectiveTag,
-  Repeatable,
+  Phase,
   Turn,
-  TurnDraft,
   UndoEntry,
   WorldSeed,
+  Zoom,
 } from '../types';
 import { completeCommand, parseCommand } from './command';
 import {
+  agentById,
+  ancestorsOf,
+  childrenOf,
+  clampZoom,
   completionOf,
-  roster,
+  constraintsOf,
+  missionRoot,
+  needsDecision,
   selectionIds,
   sessionSummary,
+  subtreeIds,
+  treeRows,
   visibleTurns,
 } from './view';
 
@@ -40,12 +41,12 @@ export function emptyCompose(): ComposeState {
   return {
     text: '',
     cursor: 0,
-    tag: 'PROMPT',
+    tag: 'DIRECT',
     quote: null,
     quoteTitle: null,
     jumpNextOnSend: false,
     broadcastTarget: null,
-    pendingApprovalTurnId: null,
+    pendingDecisionTurnId: null,
     acIndex: 0,
     acToken: '',
   };
@@ -79,19 +80,19 @@ function install(
   now: number,
   statusMessage: string,
 ): AppState {
-  const agentTurns = seed.turns.filter((turn) => turn.agentId === seed.activeAgentId);
-  const last = agentTurns[agentTurns.length - 1]?.id ?? null;
   return {
     mode: 'NORMAL',
     agents: seed.agents,
     turns: seed.turns,
+    pulse: seed.pulse,
+    pulseIndex: Math.max(0, seed.pulse.length - 1),
     scheduled: seed.scheduled,
     activeAgentId: seed.activeAgentId,
     focusTurnId: seed.focusTurnId,
-    tailFollow: seed.focusTurnId != null && seed.focusTurnId === last,
     selectAnchorId: null,
     selectHeadId: null,
     selectLinewise: false,
+    zoom: seed.zoom ?? 1,
     compose: emptyCompose(),
     command: '',
     commandCursor: 0,
@@ -105,7 +106,7 @@ function install(
     showcmd: '',
     whichKey: null,
     drawerOpen: true,
-    drawerTab: 'diff',
+    drawerTab: 'pulse',
     registers: [],
     lastRepeatable: null,
     undoStack: [],
@@ -124,9 +125,10 @@ function install(
     actionLog: [],
     statusMessage,
     nextId: seed.nextId,
+    nextBorn: seed.nextBorn,
     startedAt: now,
     now,
-    triageLatencies: [],
+    decisionLatencies: [],
     copyRequest: null,
   };
 }
@@ -138,7 +140,7 @@ export function createInitialState(now: number): AppState {
     'FREEPLAY',
     null,
     now,
-    'freeplay · Space jumps to the next agent that needs you',
+    'freeplay · Space jumps to the next decision',
   );
 }
 
@@ -152,15 +154,9 @@ export function createDrillState(id: number, now: number): AppState {
 
 function finish(state: AppState): AppState {
   if (state.practice !== 'DRILL' || state.drillId == null) return state;
-  const status = drillStatus(state.drillId, state.actionLog);
+  const status = drillStatus(state.drillId, state.actionLog, state);
   if (status.complete && !state.drillCelebrated) {
-    return {
-      ...state,
-      drillCelebrated: true,
-      drillOverlay: true,
-      completedAt: state.now,
-      statusMessage: 'drill complete',
-    };
+    return { ...state, drillCelebrated: true, drillOverlay: true, completedAt: state.now, statusMessage: 'drill complete' };
   }
   if (!status.complete && state.drillCelebrated) {
     return { ...state, drillCelebrated: false, drillOverlay: false, completedAt: null };
@@ -169,305 +165,239 @@ function finish(state: AppState): AppState {
 }
 
 function clearChord(state: AppState, showcmd = ''): AppState {
-  return {
-    ...state,
-    pendingKeys: [],
-    pendingResolvable: false,
-    resolvableLabel: null,
-    whichKey: null,
-    showcmd,
-  };
-}
-
-function agentById(state: AppState, id: string): Agent | undefined {
-  return state.agents.find((agent) => agent.id === id);
-}
-
-function activeAgent(state: AppState): Agent | undefined {
-  return agentById(state, state.activeAgentId);
-}
-
-function focusedTurn(state: AppState): Turn | undefined {
-  return state.turns.find((turn) => turn.id === state.focusTurnId);
+  return { ...state, pendingKeys: [], pendingResolvable: false, resolvableLabel: null, whichKey: null, showcmd };
 }
 
 function log(edit: Edit, entry: Omit<AppState['actionLog'][number], 'at'>): void {
   edit.set({ actionLog: [...edit.state.actionLog, { ...entry, at: edit.now }] });
 }
 
-function pushTurn(edit: Edit, agentId: string, draft: TurnDraft): string {
+function pushTurn(edit: Edit, agentId: string, draft: Omit<Turn, 'id' | 'agentId' | 'at'>): string {
   const id = edit.take();
   edit.set({ turns: [...edit.state.turns, { ...draft, id, agentId, at: edit.now }] });
   return id;
 }
 
-interface Applied {
-  turnIds: string[];
-  scheduleIds: string[];
+function pushPulse(edit: Edit, agentId: string, kind: AppState['pulse'][number]['kind'], text: string): void {
+  const id = edit.take();
+  const pulse = [...edit.state.pulse, { id, at: edit.now, agentId, kind, text }];
+  edit.set({ pulse, pulseIndex: pulse.length - 1 });
 }
 
-function applyReply(edit: Edit, agentId: string, reply: ReturnType<typeof directiveReply>, bump: boolean): Applied {
-  const agent = agentById(edit.state, agentId);
-  if (!agent) return { turnIds: [], scheduleIds: [] };
-  const epoch = bump ? agent.epoch + 1 : agent.epoch;
-  const turnIds: string[] = [];
-  let turns = edit.state.turns;
-  for (const draft of reply.turns) {
-    const id = edit.take();
-    turnIds.push(id);
-    turns = [...turns, { ...draft, id, agentId, at: edit.now }];
-  }
-  const wasWaiting = isWaiting(agent.status);
-  const nowWaiting = isWaiting(reply.status);
-  let attentionSince = agent.attentionSince;
-  let triage = edit.state.triageLatencies;
-  if (wasWaiting && !nowWaiting && agent.attentionSince != null) {
-    triage = [...triage, edit.now - agent.attentionSince];
-    attentionSince = null;
-  } else if (!wasWaiting && nowWaiting) {
-    attentionSince = edit.now;
-  } else if (!nowWaiting) {
-    attentionSince = null;
-  }
-  const active = edit.state.activeAgentId === agentId;
-  const agents = edit.state.agents.map((item) =>
-    item.id === agentId
-      ? {
-          ...item,
-          status: reply.status,
-          activity: reply.activity,
-          epoch,
-          pendingQuestion: reply.pendingQuestion,
-          attentionSince,
-          unread: active ? 0 : item.unread + reply.turns.length,
-        }
-      : item,
-  );
-  let scheduled = edit.state.scheduled;
-  const scheduleIds: string[] = [];
-  if (bump && reply.followUps.length > 0) {
-    let acc = 0;
-    const extra = [];
-    for (const step of reply.followUps) {
-      acc += step.delayMs;
-      const id = edit.take();
-      scheduleIds.push(id);
-      extra.push({
-        id,
-        agentId,
-        createdAt: edit.now,
-        delayMs: acc,
-        epoch,
-        sticky: false,
-        fired: false,
-        status: step.status,
-        activity: step.activity,
-        turn: step.turn,
-      });
-    }
-    scheduled = [...scheduled, ...extra];
-  }
-  const focusTurnId = active && turnIds.length > 0 ? turnIds[turnIds.length - 1] ?? edit.state.focusTurnId : edit.state.focusTurnId;
+function patchAgent(edit: Edit, id: string, patch: Partial<AgentNode>): void {
   edit.set({
-    turns,
-    agents,
-    scheduled,
-    triageLatencies: triage,
-    focusTurnId,
-    tailFollow: active && turnIds.length > 0 ? true : edit.state.tailFollow,
+    agents: edit.state.agents.map((agent) => (agent.id === id ? { ...agent, ...patch } : agent)),
   });
-  return { turnIds, scheduleIds };
 }
 
-function blankUndo(edit: Edit, agent: Agent | undefined, kind: UndoEntry['kind'], label: string): UndoEntry {
+function reveal(edit: Edit, id: string): void {
+  const ids = new Set(ancestorsOf(edit.state, id).map((agent) => agent.id));
+  if (ids.size === 0) return;
+  edit.set({
+    agents: edit.state.agents.map((agent) => (ids.has(agent.id) ? { ...agent, folded: false } : agent)),
+  });
+}
+
+function focusTurnFor(state: AppState, agentId: string): string | null {
+  const turns = state.turns.filter((turn) => turn.agentId === agentId);
+  const decision = turns.find((turn) => turn.decision && !turn.decision.resolved);
+  if (decision) return decision.id;
+  const visible = turns.filter((turn) => turn.level <= state.zoom);
+  return visible[visible.length - 1]?.id ?? turns[turns.length - 1]?.id ?? null;
+}
+
+function focusAgent(edit: Edit, id: string): void {
+  reveal(edit, id);
+  edit.set({
+    activeAgentId: id,
+    focusTurnId: focusTurnFor(edit.state, id),
+    mode: edit.state.mode === 'SELECT' ? 'NORMAL' : edit.state.mode,
+    selectAnchorId: null,
+    selectHeadId: null,
+  });
+}
+
+function active(edit: Edit): AgentNode | undefined {
+  return agentById(edit.state, edit.state.activeAgentId);
+}
+
+function focused(edit: Edit): Turn | undefined {
+  return edit.state.turns.find((turn) => turn.id === edit.state.focusTurnId);
+}
+
+function snapshot(agent: AgentNode): UndoEntry['agentSnapshots'][number] {
   return {
-    kind,
+    id: agent.id,
+    phase: agent.phase,
+    progress: agent.progress,
+    intent: agent.intent,
+    autonomy: agent.autonomy,
+    priority: agent.priority,
+    paused: agent.paused,
+    archived: agent.archived,
+    folded: agent.folded,
+    ownConstraints: [...agent.ownConstraints],
+    attentionSince: agent.attentionSince,
+    epoch: agent.epoch,
+  };
+}
+
+function blankUndo(edit: Edit, agents: AgentNode[], label: string): UndoEntry {
+  return {
     label,
-    agentId: agent?.id,
-    prevStatus: agent?.status,
-    prevActivity: agent?.activity,
-    prevAttentionSince: agent?.attentionSince,
-    prevEpoch: agent?.epoch,
-    prevQuestion: agent?.pendingQuestion,
-    prevArchived: agent?.archived,
-    prevActiveAgentId: edit.state.activeAgentId,
-    prevFocusTurnId: edit.state.focusTurnId,
-    prevTailFollow: edit.state.tailFollow,
-    prevDrawerOpen: edit.state.drawerOpen,
-    prevDrawerTab: edit.state.drawerTab,
     addedTurnIds: [],
     addedScheduleIds: [],
+    addedAgentIds: [],
     prevUnfiredIds: edit.state.scheduled.filter((event) => !event.fired).map((event) => event.id),
     logLength: edit.state.actionLog.length,
-    triageLength: edit.state.triageLatencies.length,
+    latencyLength: edit.state.decisionLatencies.length,
+    prevActiveAgentId: edit.state.activeAgentId,
+    prevFocusTurnId: edit.state.focusTurnId,
+    agentSnapshots: agents.map(snapshot),
   };
 }
 
 function pushUndo(edit: Edit, entry: UndoEntry): void {
-  edit.set({ undoStack: [...edit.state.undoStack, entry] });
+  edit.set({ undoStack: [...edit.state.undoStack, entry].slice(-40) });
 }
 
-function focusAgent(edit: Edit, agentId: string): void {
-  const turns = edit.state.turns.filter((turn) => turn.agentId === agentId);
-  const approval = turns.find((turn) => turn.approval && !turn.approval.resolved);
-  const question = [...turns].reverse().find((turn) => turn.kind === 'question' || turn.kind === 'error');
-  const last = turns[turns.length - 1]?.id ?? null;
-  const focus = approval?.id ?? question?.id ?? last;
-  edit.set({
-    activeAgentId: agentId,
-    focusTurnId: focus,
-    tailFollow: focus != null && focus === last,
-    mode: edit.state.mode === 'SELECT' ? 'NORMAL' : edit.state.mode,
-    selectAnchorId: null,
-    selectHeadId: null,
-    agents: edit.state.agents.map((agent) => (agent.id === agentId ? { ...agent, unread: 0 } : agent)),
-  });
-}
-
-function moveFocus(edit: Edit, delta: number): void {
+function moveStream(edit: Edit, delta: number): void {
   const turns = visibleTurns(edit.state);
   if (turns.length === 0) return;
   let index = turns.findIndex((turn) => turn.id === edit.state.focusTurnId);
   if (index < 0) index = delta < 0 ? turns.length - 1 : 0;
   else index = Math.min(turns.length - 1, Math.max(0, index + delta));
   const next = turns[index];
-  if (!next) return;
-  edit.set({
-    focusTurnId: next.id,
-    tailFollow: next.id === turns[turns.length - 1]?.id,
-  });
+  if (next) edit.set({ focusTurnId: next.id });
 }
 
-function jumpWaiting(edit: Edit, dir: 1 | -1): void {
-  const agents = roster(edit.state);
-  if (agents.length === 0) return;
-  const start = Math.max(0, agents.findIndex((agent) => agent.id === edit.state.activeAgentId));
-  for (let step = 1; step <= agents.length; step += 1) {
-    const agent = agents[(start + dir * step + agents.length * 4) % agents.length];
-    if (agent && agent.id !== edit.state.activeAgentId && isWaiting(agent.status)) {
-      focusAgent(edit, agent.id);
-      log(edit, { type: 'attention-jump', agentId: agent.id });
-      edit.msg(`→ ${agent.slot} ${agent.name}`);
-      return;
-    }
-  }
-  edit.msg('no other agent waiting');
-}
-
-function neighbor(edit: Edit, dir: 1 | -1): void {
-  const agents = roster(edit.state);
-  const start = agents.findIndex((agent) => agent.id === edit.state.activeAgentId);
-  if (start < 0 || agents.length === 0) return;
-  const agent = agents[(start + dir + agents.length) % agents.length];
-  if (!agent || agent.id === edit.state.activeAgentId) {
+function moveTree(edit: Edit, dir: 1 | -1): void {
+  const rows = treeRows(edit.state);
+  if (rows.length === 0) return;
+  const index = rows.findIndex((row) => row.agent.id === edit.state.activeAgentId);
+  const next = rows[(index < 0 ? 0 : index + dir + rows.length) % rows.length];
+  if (!next || next.agent.id === edit.state.activeAgentId) {
     edit.msg('no other agent');
     return;
   }
-  focusAgent(edit, agent.id);
-  edit.msg(`${agent.slot} ${agent.name}`);
+  focusAgent(edit, next.agent.id);
+  edit.msg(next.agent.name);
 }
 
-function gotoSlot(edit: Edit, slot: number | undefined): void {
+function jumpAttention(edit: Edit, dir: 1 | -1): void {
+  const order = treeRows(edit.state, true);
+  if (!order.some((row) => needsDecision(edit.state, row.agent))) {
+    edit.msg('no decision waiting');
+    return;
+  }
+  const start = order.findIndex((row) => row.agent.id === edit.state.activeAgentId);
+  const begin = start < 0 ? 0 : start;
+  for (let step = 1; step <= order.length; step += 1) {
+    const row = order[(begin + dir * step + order.length * 4) % order.length];
+    if (row && row.agent.id !== edit.state.activeAgentId && needsDecision(edit.state, row.agent)) {
+      focusAgent(edit, row.agent.id);
+      log(edit, { type: 'attention-jump', agentId: row.agent.id });
+      edit.msg(`→ ${row.agent.name}`);
+      return;
+    }
+  }
+  edit.msg('no other decision');
+}
+
+function gotoMission(edit: Edit, slot: number | undefined): void {
   if (slot == null) return;
   const agent = edit.state.agents.find((item) => item.slot === slot && !item.archived);
   if (!agent) {
-    const archived = edit.state.agents.find((item) => item.slot === slot);
-    edit.msg(archived ? `agent ${slot} is archived` : `no agent ${slot}`);
+    edit.msg(edit.state.agents.some((item) => item.slot === slot) ? `mission ${slot} is archived` : `no mission ${slot}`);
     return;
   }
   focusAgent(edit, agent.id);
   edit.msg(`${agent.slot} ${agent.name}`);
 }
 
-function resolveApproval(edit: Edit, turnId: string, resolved: 'approved' | 'rejected'): void {
-  edit.set({
-    turns: edit.state.turns.map((turn) =>
-      turn.id === turnId && turn.approval ? { ...turn, approval: { ...turn.approval, resolved } } : turn,
-    ),
-  });
+function openDecision(turn: Turn | undefined): Turn | undefined {
+  if (!turn?.decision || turn.decision.resolved) return undefined;
+  return turn;
 }
 
-function approveTurn(edit: Edit, turn: Turn, opts: { quiet?: boolean; asRepeat?: boolean } = {}): boolean {
-  if (!turn.approval || turn.approval.resolved) return false;
+function recommendedOption(turn: Turn): DecisionOption | undefined {
+  return turn.decision?.options.find((option) => option.recommended) ?? turn.decision?.options[0];
+}
+
+function resolveDecision(edit: Edit, turn: Turn, choice: { key: string; title: string; custom?: boolean }, asRepeat = false): void {
   const agent = agentById(edit.state, turn.agentId);
-  if (!agent) return false;
-  const undo = blankUndo(edit, agent, 'approve', `approve ${agent.name}`);
-  undo.turnId = turn.id;
-  resolveApproval(edit, turn.id, 'approved');
+  if (!agent || !turn.decision || turn.decision.resolved) return;
+  const undo = blankUndo(edit, [agent], `decide ${agent.name}`);
+  undo.decisionTurnId = turn.id;
+  edit.set({
+    turns: edit.state.turns.map((item) =>
+      item.id === turn.id && item.decision
+        ? { ...item, decision: { ...item.decision, resolved: { key: choice.key, title: choice.title, custom: choice.custom } } }
+        : item,
+    ),
+  });
+  const phase: Phase = agent.phase === 'DECISION' || agent.phase === 'BLOCKED' ? 'EXECUTING' : agent.phase;
+  const latency = agent.attentionSince != null ? edit.now - agent.attentionSince : null;
+  patchAgent(edit, agent.id, {
+    phase,
+    intent: `pursuing · ${choice.title}`.slice(0, 72),
+    progress: Math.min(96, agent.progress + 6),
+    attentionSince: null,
+    epoch: agent.epoch + 1,
+  });
+  if (latency != null) edit.set({ decisionLatencies: [...edit.state.decisionLatencies, latency] });
   const userId = pushTurn(edit, agent.id, {
+    level: 1,
     kind: 'directive',
-    title: 'APPROVED',
-    body: turn.approval.summary,
+    tag: choice.custom ? 'DIRECTION' : 'DIRECT',
+    title: choice.custom ? 'DIRECTION' : `OPTION ${choice.key}`,
+    body: choice.title,
     from: 'user',
   });
-  const applied = applyReply(edit, agent.id, approvalReply(agent, turn), true);
-  undo.addedTurnIds = [userId, ...applied.turnIds];
-  undo.addedScheduleIds = applied.scheduleIds;
+  const reply = decisionReply(agent, choice.title, Boolean(choice.custom));
+  const replyId = pushTurn(edit, agent.id, reply);
+  undo.addedTurnIds = [userId, replyId];
   pushUndo(edit, undo);
   log(edit, {
-    type: 'approve',
+    type: 'decide',
     agentId: agent.id,
-    turnId: turn.id,
-    risk: turn.approval.risk,
+    option: choice.key,
+    text: choice.title,
+    custom: Boolean(choice.custom),
+    recommended: !choice.custom && recommendedOption(turn)?.key === choice.key,
     liveIncoming: turn.liveIncoming,
   });
-  if (opts.asRepeat) log(edit, { type: 'repeat', of: 'approve', agentId: agent.id });
-  edit.set({ lastRepeatable: { type: 'approve' } });
-  if (!opts.quiet) edit.msg(`approved ${agent.name} · ${turn.approval.summary}`);
+  if (asRepeat) log(edit, { type: 'repeat', of: 'pick', agentId: agent.id, option: choice.key });
+  edit.set({ lastRepeatable: { type: 'pick', key: choice.key }, focusTurnId: replyId });
+  pushPulse(edit, agent.id, 'decision', `${agent.name} locked “${choice.title}”`);
+  edit.msg(`${agent.name} · ${choice.title}`);
+}
+
+function pickRecommended(edit: Edit, asRepeat = false): void {
+  const turn = openDecision(focused(edit));
+  if (!turn) {
+    edit.msg('no open decision on this card');
+    return;
+  }
+  const option = recommendedOption(turn);
+  if (!option) return;
+  resolveDecision(edit, turn, option, asRepeat);
+}
+
+function pickKey(edit: Edit, key: string): boolean {
+  const turn = openDecision(focused(edit));
+  const option = turn?.decision?.options.find((item) => item.key === key);
+  if (!turn || !option) return false;
+  resolveDecision(edit, turn, option);
   return true;
 }
 
-function approveFocused(edit: Edit, asRepeat = false): void {
-  const turn = focusedTurn(edit.state);
-  if (!turn?.approval || turn.approval.resolved) {
-    edit.msg('nothing to approve here');
-    return;
-  }
-  approveTurn(edit, turn, { asRepeat });
-}
-
-function approveAllLow(edit: Edit): void {
-  const pending = edit.state.turns.filter(
-    (turn) => turn.approval && !turn.approval.resolved && turn.approval.risk === 'low',
-  );
-  let count = 0;
-  for (const turn of pending) {
-    if (approveTurn(edit, turn, { quiet: true })) count += 1;
-  }
-  edit.msg(count ? `approved ${count} low-risk` : 'no low-risk approvals');
-}
-
-function openCompose(
-  edit: Edit,
-  patch: Partial<ComposeState> & Pick<ComposeState, 'tag'>,
-): void {
+function openCompose(edit: Edit, patch: Partial<ComposeState> & Pick<ComposeState, 'tag'>): void {
   const text = patch.text ?? '';
   edit.set({
     mode: 'COMPOSE',
-    compose: {
-      ...emptyCompose(),
-      ...patch,
-      text,
-      cursor: patch.cursor ?? text.length,
-    },
+    compose: { ...emptyCompose(), ...patch, text, cursor: patch.cursor ?? text.length },
   });
-}
-
-function logTag(tag: DirectiveTag): ActionType {
-  switch (tag) {
-    case 'STEER':
-      return 'steer';
-    case 'REJECT':
-      return 'reject';
-    case 'QUOTE':
-      return 'quote';
-    case 'PIPE':
-      return 'pipe';
-    case 'BROADCAST':
-      return 'broadcast';
-    default:
-      return 'prompt';
-  }
 }
 
 function sendDirective(
@@ -475,65 +405,115 @@ function sendDirective(
   tag: DirectiveTag,
   text: string,
   quote: string | null,
-  extras: {
-    approvalTurnId?: string | null;
-    jump?: boolean;
-    asRepeat?: boolean;
-    sourceAgentId?: string;
-  } = {},
+  extras: { jump?: boolean; asRepeat?: boolean; sourceAgentId?: string; decisionTurnId?: string | null } = {},
 ): void {
-  const agent = activeAgent(edit.state);
+  const agent = active(edit);
   if (!agent) return;
-  if (extras.approvalTurnId) resolveApproval(edit, extras.approvalTurnId, 'rejected');
   const payload = [text.trim(), quote?.trim()].filter((part) => part && part.length > 0).join('\n\n');
-  const userId = pushTurn(edit, agent.id, {
-    kind: 'directive',
-    tag,
-    title: tag,
-    body: payload,
-    from: 'user',
-  });
+  if (tag === 'CONSTRAINT') {
+    const line = text.trim();
+    if (!line) {
+      edit.msg('empty guardrail');
+      return;
+    }
+    if (!agent.ownConstraints.includes(line)) patchAgent(edit, agent.id, { ownConstraints: [...agent.ownConstraints, line] });
+  }
+  if (extras.decisionTurnId) {
+    const turn = edit.state.turns.find((item) => item.id === extras.decisionTurnId);
+    if (turn?.decision && !turn.decision.resolved) {
+      resolveDecision(edit, turn, { key: 'custom', title: text.trim(), custom: true });
+      edit.set({ mode: 'NORMAL', compose: emptyCompose(), lastRepeatable: { type: 'directive', tag, text: text.trim() } });
+      if (extras.jump) jumpAttention(edit, 1);
+      return;
+    }
+  }
+  pushTurn(edit, agent.id, { level: 1, kind: 'directive', tag, title: tag, body: payload, from: 'user' });
   const reply = directiveReply(agent, tag, payload);
-  const applied = applyReply(edit, agent.id, reply, true);
-  const repeatable: Repeatable = { type: 'directive', tag, text: text.trim() || quote || '' };
+  const replyId = pushTurn(edit, agent.id, reply.turns[0] ?? { level: 1, kind: 'signal', title: 'ack', body: payload, from: 'agent' });
+  patchAgent(edit, agent.id, {
+    phase: reply.phase ?? agent.phase,
+    intent: reply.intent,
+    progress: reply.progress ?? agent.progress,
+    epoch: agent.epoch + 1,
+  });
+  const type =
+    tag === 'STEER'
+      ? 'steer'
+      : tag === 'CONSTRAINT'
+        ? 'constraint'
+        : tag === 'CRITIQUE'
+          ? 'critique'
+          : tag === 'PIPE'
+            ? 'pipe'
+            : tag === 'BROADCAST'
+              ? 'broadcast'
+              : 'prompt';
   log(edit, {
-    type: logTag(tag),
+    type,
     agentId: agent.id,
     targetAgentId: tag === 'PIPE' ? agent.id : undefined,
     sourceAgentId: extras.sourceAgentId,
     text: text.trim(),
   });
-  if (extras.asRepeat) log(edit, { type: 'repeat', of: 'directive', agentId: agent.id, text: text.trim() });
-  edit.set({
-    mode: 'NORMAL',
-    compose: emptyCompose(),
-    lastRepeatable: repeatable,
-  });
+  if (extras.asRepeat) log(edit, { type: 'repeat', of: tag === 'PIPE' ? 'pipe' : 'directive', agentId: agent.id });
+  const repeatable =
+    tag === 'STEER'
+      ? { type: 'steer' as const, text: text.trim() }
+      : tag === 'CONSTRAINT'
+        ? { type: 'constraint' as const, text: text.trim() }
+        : tag === 'PIPE'
+          ? { type: 'pipe' as const }
+          : { type: 'directive' as const, tag, text: text.trim() };
+  edit.set({ mode: 'NORMAL', compose: emptyCompose(), lastRepeatable: repeatable, focusTurnId: replyId });
+  if (tag === 'STEER') pushPulse(edit, agent.id, 'steer', `${agent.name} steered: ${text.trim()}`);
+  if (tag === 'CONSTRAINT') {
+    const count = subtreeIds(edit.state, agent.id).length - 1;
+    pushPulse(edit, agent.id, 'constraint', `${agent.name} guardrail propagated to ${count} sub-agent${count === 1 ? '' : 's'}`);
+  }
   edit.msg(`sent [${tag}] → ${agent.name}`);
-  void userId;
-  void applied;
-  if (extras.jump) jumpWaiting(edit, 1);
+  if (extras.jump) jumpAttention(edit, 1);
+}
+
+function broadcast(edit: Edit, text: string, target: 'all' | 'subtree'): void {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    edit.msg('empty broadcast');
+    return;
+  }
+  const root = target === 'all' ? null : missionRoot(edit.state, edit.state.activeAgentId);
+  const ids =
+    target === 'all'
+      ? edit.state.agents.filter((agent) => !agent.parentId && !agent.archived).map((agent) => agent.id)
+      : root
+        ? subtreeIds(edit.state, root.id)
+        : [];
+  if (ids.length === 0) {
+    edit.msg('nobody to broadcast to');
+    return;
+  }
+  for (const id of ids) {
+    const agent = agentById(edit.state, id);
+    if (!agent) continue;
+    pushTurn(edit, id, { level: 1, kind: 'directive', tag: 'BROADCAST', title: 'BROADCAST', body: trimmed, from: 'user' });
+    const reply = directiveReply(agent, 'BROADCAST', trimmed);
+    pushTurn(edit, id, reply.turns[0] ?? { level: 1, kind: 'signal', title: 'ack', body: trimmed, from: 'agent' });
+    patchAgent(edit, id, { intent: reply.intent });
+  }
+  log(edit, { type: 'broadcast', broadcastTarget: target, text: trimmed, agentId: root?.id });
+  pushPulse(edit, root?.id ?? ids[0] ?? '', 'broadcast', `broadcast to ${ids.length} agent${ids.length === 1 ? '' : 's'}`);
+  edit.msg(`broadcast → ${ids.length}`);
 }
 
 function sendCompose(edit: Edit): void {
   const compose = edit.state.compose;
   const text = compose.text.trim();
   if (compose.broadcastTarget) {
-    if (!text) {
-      edit.msg('empty broadcast');
-      return;
-    }
-    sendBroadcast(edit, text, compose.broadcastTarget);
+    broadcast(edit, compose.text, compose.broadcastTarget);
     edit.set({ mode: 'NORMAL', compose: emptyCompose() });
     return;
   }
-  const needsText =
-    compose.tag === 'REJECT' ||
-    compose.tag === 'STEER' ||
-    compose.tag === 'PROMPT' ||
-    compose.tag === 'REPLY' ||
-    compose.tag === 'PIPE';
-  if (needsText && !text) {
+  const needs = compose.tag === 'STEER' || compose.tag === 'DIRECT' || compose.tag === 'DIRECTION' || compose.tag === 'CONSTRAINT' || compose.tag === 'PIPE';
+  if (needs && !text) {
     edit.msg('empty message');
     return;
   }
@@ -542,54 +522,79 @@ function sendCompose(edit: Edit): void {
     return;
   }
   sendDirective(edit, compose.tag, compose.text, compose.quote, {
-    approvalTurnId: compose.tag === 'REJECT' ? compose.pendingApprovalTurnId : null,
     jump: compose.jumpNextOnSend,
+    decisionTurnId: compose.tag === 'DIRECTION' ? compose.pendingDecisionTurnId : null,
     sourceAgentId: compose.tag === 'PIPE' ? edit.state.registers[0]?.agentId : undefined,
   });
 }
 
-function sendBroadcast(edit: Edit, text: string, target: 'all' | 'running'): void {
-  const ids = roster(edit.state)
-    .filter((agent) => target === 'all' || agent.status === 'RUNNING')
-    .map((agent) => agent.id);
-  if (ids.length === 0) {
-    edit.msg('nobody to broadcast to');
-    return;
-  }
-  const freeze = /freeze/i.test(text);
-  for (const id of ids) {
-    const agent = agentById(edit.state, id);
-    if (!agent) continue;
-    pushTurn(edit, id, {
-      kind: 'directive',
-      tag: 'BROADCAST',
-      title: 'BROADCAST',
-      body: text.trim(),
-      from: 'user',
-    });
-    applyReply(edit, id, broadcastReply(agent, text), freeze);
-  }
-  log(edit, { type: 'broadcast', broadcastTarget: target, text: text.trim() });
-  edit.msg(`broadcast → ${ids.length} ${target === 'running' ? 'running' : 'agents'}`);
+function cycleAutonomy(edit: Edit): void {
+  const agent = active(edit);
+  if (!agent) return;
+  const value = nextAutonomy(agent.autonomy);
+  const affected = [agent, ...(!agent.parentId ? edit.state.agents.filter((item) => ancestorsOf(edit.state, item.id).some((parent) => parent.id === agent.id) && item.autonomy === agent.autonomy) : [])];
+  const undo = blankUndo(edit, affected, `autonomy ${agent.name}`);
+  for (const item of affected) patchAgent(edit, item.id, { autonomy: value });
+  pushUndo(edit, undo);
+  log(edit, { type: 'autonomy', agentId: agent.id, autonomy: value });
+  edit.set({ lastRepeatable: { type: 'autonomy' } });
+  edit.msg(`${agent.name} · ${value}`);
 }
 
-function runSnippet(edit: Edit, id: ReturnType<typeof snippetIdFromAction>, asRepeat = false): void {
-  if (!id) return;
-  const agent = activeAgent(edit.state);
+function togglePause(edit: Edit, id: string, asRepeat = false): void {
+  const agent = agentById(edit.state, id);
   if (!agent) return;
-  const text = SNIPPET_TEXT[id];
-  pushTurn(edit, agent.id, {
-    kind: 'directive',
-    tag: 'SNIPPET',
-    title: id,
-    body: text,
-    from: 'user',
-  });
-  applyReply(edit, agent.id, snippetReply(agent, id), true);
-  log(edit, { type: 'snippet', snippetId: id, agentId: agent.id, text });
-  if (asRepeat) log(edit, { type: 'repeat', of: 'snippet', snippetId: id, agentId: agent.id });
-  edit.set({ lastRepeatable: { type: 'snippet', id } });
-  edit.msg(`snippet ${id} → ${agent.name}`);
+  const paused = !agent.paused;
+  const undo = blankUndo(edit, [agent], `${paused ? 'pause' : 'resume'} ${agent.name}`);
+  patchAgent(edit, id, { paused, attentionSince: paused ? null : agent.attentionSince });
+  pushUndo(edit, undo);
+  log(edit, { type: 'pause', agentId: id, paused });
+  if (asRepeat) log(edit, { type: 'repeat', of: 'pause', agentId: id });
+  edit.set({ lastRepeatable: { type: 'pause' } });
+  edit.msg(`${paused ? 'paused' : 'resumed'} ${agent.name}`);
+}
+
+function pauseSubtree(edit: Edit): void {
+  const agent = active(edit);
+  if (!agent) return;
+  const ids = subtreeIds(edit.state, agent.id);
+  const nodes = ids.map((id) => agentById(edit.state, id)).filter((item): item is AgentNode => Boolean(item));
+  const pausing = nodes.some((item) => !item.paused);
+  const undo = blankUndo(edit, nodes, `${pausing ? 'pause' : 'resume'} subtree`);
+  for (const item of nodes) patchAgent(edit, item.id, { paused: pausing });
+  pushUndo(edit, undo);
+  log(edit, { type: 'pause', agentId: agent.id, paused: pausing, subtree: true });
+  edit.msg(`${pausing ? 'paused' : 'resumed'} ${nodes.length} in ${agent.name}`);
+}
+
+function cyclePriority(edit: Edit): void {
+  const agent = active(edit);
+  if (!agent) return;
+  const value = nextPriority(agent.priority);
+  const undo = blankUndo(edit, [agent], `priority ${agent.name}`);
+  patchAgent(edit, agent.id, { priority: value });
+  pushUndo(edit, undo);
+  log(edit, { type: 'priority', agentId: agent.id, priority: value });
+  edit.msg(`${agent.name} · ${value}`);
+}
+
+function setFold(edit: Edit, folded: boolean): void {
+  const agent = active(edit);
+  if (!agent) return;
+  if (childrenOf(edit.state, agent.id).length === 0 && folded) {
+    edit.msg('no sub-agents');
+    return;
+  }
+  patchAgent(edit, agent.id, { folded });
+  log(edit, { type: 'fold', agentId: agent.id, folded });
+  edit.msg(folded ? `folded ${agent.name}` : `expanded ${agent.name}`);
+}
+
+function setZoom(edit: Edit, level: Zoom): void {
+  const agent = active(edit);
+  edit.set({ zoom: level, focusTurnId: agent ? focusTurnFor({ ...edit.state, zoom: level }, agent.id) : edit.state.focusTurnId });
+  log(edit, { type: 'zoom', level, agentId: agent?.id });
+  edit.msg(level === 1 ? 'signal' : level === 2 ? 'reasoning' : 'trace');
 }
 
 function yankTurns(edit: Edit, turns: Turn[]): void {
@@ -601,27 +606,26 @@ function yankTurns(edit: Edit, turns: Turn[]): void {
   if (!first) return;
   const agent = agentById(edit.state, first.agentId);
   if (!agent) return;
-  const parts = turns.map((turn) => {
-    const owner = agentById(edit.state, turn.agentId) ?? agent;
-    return registerBody(owner, turn);
-  });
-  const label = parts.length === 1 ? parts[0]?.label ?? first.title : `${parts.length} turns`;
-  const body = parts.map((part) => part.body).join('\n\n');
+  const label = turns.length === 1 ? first.title : `${turns.length} signals`;
+  const body = turns
+    .map((turn) => {
+      const owner = agentById(edit.state, turn.agentId);
+      return `${owner?.name ?? turn.agentId} · ${turn.title}\n${turn.body}`;
+    })
+    .join('\n\n');
   const id = edit.take();
   edit.set({
-    registers: [
-      { id, agentId: agent.id, agentName: agent.name, label, body, at: edit.now },
-      ...edit.state.registers,
-    ].slice(0, 12),
+    registers: [{ id, agentId: agent.id, agentName: agent.name, label, body, at: edit.now }, ...edit.state.registers].slice(0, 12),
+    drawerOpen: true,
+    drawerTab: 'registers',
   });
-  log(edit, { type: 'yank', agentId: agent.id, turnId: first.id });
+  log(edit, { type: 'yank', agentId: agent.id });
   edit.msg(`yanked ${label}`);
-  if (edit.state.drawerTab === 'diff') edit.set({ drawerOpen: true, drawerTab: 'registers' });
 }
 
 function pipeSend(edit: Edit, asRepeat = false): void {
   const reg = edit.state.registers[0];
-  const agent = activeAgent(edit.state);
+  const agent = active(edit);
   if (!reg) {
     edit.msg('register empty');
     return;
@@ -632,145 +636,97 @@ function pipeSend(edit: Edit, asRepeat = false): void {
   edit.msg(`piped ${reg.label} → ${agent.name}`);
 }
 
-function nextSlot(edit: Edit): number {
-  return edit.state.agents.reduce((max, agent) => Math.max(max, agent.slot), 0) + 1;
-}
-
-function forkFrom(edit: Edit, turns: Turn[]): void {
-  const parent = activeAgent(edit.state);
-  if (!parent || turns.length === 0) {
-    edit.msg('nothing to fork');
-    return;
-  }
-  const slot = nextSlot(edit);
-  let name = `${parent.name}-fork`;
+function forkChild(edit: Edit, turns: Turn[]): void {
+  const parent = active(edit);
+  if (!parent) return;
+  const born = edit.state.nextBorn;
+  edit.set({ nextBorn: born + 1 });
+  let name = `${parent.name}-delegate`;
   let n = 2;
-  while (edit.state.agents.some((agent) => agent.name === name || agent.id === name)) {
-    name = `${parent.name}-fork-${n}`;
+  while (edit.state.agents.some((agent) => agent.id === name || agent.name === name)) {
+    name = `${parent.name}-delegate-${n}`;
     n += 1;
   }
-  const id = `fork-${slot}`;
-  const quote = turns
-    .map((turn) => quoteTurn(agentById(edit.state, turn.agentId)?.name ?? parent.name, turn).body)
-    .join('\n');
-  const agent: Agent = {
+  const id = name;
+  const quote = turns.map((turn) => quoteTurn(agentById(edit.state, turn.agentId)?.name ?? parent.name, turn).body).join('\n');
+  const child: AgentNode = {
     id,
-    slot,
+    slot: null,
+    parentId: parent.id,
     name,
-    role: `fork of ${parent.name}`,
-    status: 'RUNNING',
-    activity: `seeded from ${parent.name}`,
-    unread: 0,
+    goal: turns[0]?.title ?? `Delegated from ${parent.name}`,
+    phase: 'PLANNING',
+    progress: 5,
+    intent: 'seeded from the focused signal',
+    autonomy: parent.autonomy,
+    priority: parent.priority,
+    paused: false,
     archived: false,
-    task: `review ${turns[0]?.title ?? parent.task}`,
-    epoch: 0,
-    pendingQuestion: null,
+    folded: false,
+    ownConstraints: [],
     attentionSince: null,
+    epoch: 0,
+    born,
   };
-  edit.set({ agents: [...edit.state.agents, agent] });
-  pushTurn(edit, id, {
-    kind: 'system',
-    title: 'seed',
-    body: `Forked from ${parent.name} with this context:\n${quote}`,
-    from: 'system',
-  });
-  pushTurn(edit, id, {
-    kind: 'reply',
-    title: 'fork online',
-    body: `Fork online. I have the parent context for “${turns[0]?.title ?? parent.task}” and I will continue as a separate worker.`,
-    from: 'agent',
-  });
+  edit.set({ agents: [...edit.state.agents.map((agent) => (agent.id === parent.id ? { ...agent, folded: false, phase: agent.phase === 'PLANNING' ? 'DELEGATING' : agent.phase } : agent)), child] });
+  pushTurn(edit, id, { level: 1, kind: 'system', title: 'seed', body: `Delegated by ${parent.name}.\n${quote || parent.goal}`, from: 'system' });
+  pushTurn(edit, id, { level: 1, kind: 'signal', title: 'sub-agent online', body: `I own “${child.goal}” under ${parent.name}. I will escalate only at a real decision.`, from: 'agent' });
   focusAgent(edit, id);
   log(edit, { type: 'fork', agentId: id, sourceAgentId: parent.id });
-  edit.msg(`forked ${name} on ${slot}`);
+  pushPulse(edit, id, 'spawn', `${parent.name} delegated ${name}`);
+  edit.msg(`delegated ${name}`);
 }
 
-function slug(name: string): string {
-  return name
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, '-')
-    .replace(/[^a-z0-9-]/g, '')
-    .slice(0, 24);
-}
-
-function spawnAgent(edit: Edit, raw: string): void {
-  const name = slug(raw);
+function spawnMission(edit: Edit, raw: string): void {
+  const name = raw.trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '').slice(0, 28);
   if (!name) {
-    edit.msg('usage: :spawn <name>');
+    edit.msg('usage: :mission <name>');
     return;
   }
   let unique = name;
   let n = 2;
-  while (edit.state.agents.some((agent) => agent.name === unique || agent.id === unique)) {
+  while (edit.state.agents.some((agent) => agent.id === unique || agent.name === unique)) {
     unique = `${name}-${n}`;
     n += 1;
   }
-  const slot = nextSlot(edit);
-  const agent: Agent = {
+  const slot = edit.state.agents.reduce((max, agent) => Math.max(max, agent.slot ?? 0), 0) + 1;
+  const child: AgentNode = {
     id: unique,
     slot,
+    parentId: null,
     name: unique,
-    role: 'spawned',
-    status: 'IDLE',
-    activity: 'awaiting directive',
-    unread: 0,
+    goal: raw.trim(),
+    phase: 'PLANNING',
+    progress: 0,
+    intent: 'awaiting direction',
+    autonomy: 'COLLABORATIVE',
+    priority: 'NORMAL',
+    paused: false,
     archived: false,
-    task: 'unspecified',
-    epoch: 0,
-    pendingQuestion: null,
+    folded: false,
+    ownConstraints: [],
     attentionSince: null,
+    epoch: 0,
+    born: edit.state.nextBorn,
   };
-  edit.set({ agents: [...edit.state.agents, agent] });
-  pushTurn(edit, unique, {
-    kind: 'system',
-    title: 'spawned',
-    body: `${unique} is idle. Press i and give it a task.`,
-    from: 'system',
-  });
+  edit.set({ nextBorn: edit.state.nextBorn + 1, agents: [...edit.state.agents, child] });
+  pushTurn(edit, unique, { level: 1, kind: 'system', title: 'mission opened', body: `${unique} is a top-level mission. Direct it with i.`, from: 'system' });
   focusAgent(edit, unique);
-  edit.msg(`spawned ${unique} on ${slot} — i to task it`);
-}
-
-function stopAgent(edit: Edit): void {
-  const agent = activeAgent(edit.state);
-  if (!agent) return;
-  if (agent.archived) return;
-  const undo = blankUndo(edit, agent, 'stop', `stop ${agent.name}`);
-  const id = pushTurn(edit, agent.id, {
-    kind: 'system',
-    title: 'STOPPED',
-    body: 'Stopped by the operator.',
-    from: 'system',
-  });
-  undo.addedTurnIds = [id];
-  const agents = edit.state.agents.map((item) =>
-    item.id === agent.id
-      ? {
-          ...item,
-          status: 'IDLE' as const,
-          activity: 'stopped by operator',
-          epoch: item.epoch + 1,
-          attentionSince: null,
-        }
-      : item,
-  );
-  edit.set({ agents });
-  pushUndo(edit, undo);
-  log(edit, { type: 'stop', agentId: agent.id });
-  edit.msg(`stopped ${agent.name}`);
+  log(edit, { type: 'mission', agentId: unique });
+  edit.msg(`mission ${slot} ${unique}`);
 }
 
 function archiveAgent(edit: Edit): void {
-  const agent = activeAgent(edit.state);
+  const agent = active(edit);
   if (!agent) return;
-  const undo = blankUndo(edit, agent, 'archive', `archive ${agent.name}`);
-  undo.prevArchived = false;
+  const ids = subtreeIds(edit.state, agent.id);
+  const nodes = ids.map((id) => agentById(edit.state, id)).filter((item): item is AgentNode => Boolean(item));
+  const undo = blankUndo(edit, nodes, `archive ${agent.name}`);
   edit.set({
-    agents: edit.state.agents.map((item) => (item.id === agent.id ? { ...item, archived: true } : item)),
+    agents: edit.state.agents.map((item) => (ids.includes(item.id) ? { ...item, archived: true, paused: true } : item)),
   });
-  const next = roster(edit.state)[0];
-  if (next) focusAgent(edit, next.id);
+  const next = treeRows(edit.state)[0];
+  if (next) focusAgent(edit, next.agent.id);
   pushUndo(edit, undo);
   log(edit, { type: 'archive', agentId: agent.id });
   edit.msg(`archived ${agent.name}`);
@@ -782,93 +738,32 @@ function undo(edit: Edit): void {
     edit.msg('nothing to undo');
     return;
   }
-  const scheduled = edit.state.scheduled
-    .filter((event) => !entry.addedScheduleIds.includes(event.id))
-    .map((event) => (entry.prevUnfiredIds.includes(event.id) ? { ...event, fired: false } : event));
   let turns = edit.state.turns.filter((turn) => !entry.addedTurnIds.includes(turn.id));
-  if (entry.turnId) {
+  if (entry.decisionTurnId) {
     turns = turns.map((turn) =>
-      turn.id === entry.turnId && turn.approval
-        ? { ...turn, approval: { ...turn.approval, resolved: undefined } }
-        : turn,
+      turn.id === entry.decisionTurnId && turn.decision ? { ...turn, decision: { ...turn.decision, resolved: undefined } } : turn,
     );
   }
-  const agents = entry.agentId
-    ? edit.state.agents.map((agent) =>
-        agent.id === entry.agentId
-          ? {
-              ...agent,
-              status: entry.prevStatus ?? agent.status,
-              activity: entry.prevActivity ?? agent.activity,
-              attentionSince:
-                entry.prevAttentionSince === undefined ? agent.attentionSince : entry.prevAttentionSince,
-              epoch: entry.prevEpoch ?? agent.epoch,
-              pendingQuestion: entry.prevQuestion === undefined ? agent.pendingQuestion : entry.prevQuestion,
-              archived: entry.prevArchived ?? agent.archived,
-            }
-          : agent,
-      )
-    : edit.state.agents;
+  const snapshots = new Map(entry.agentSnapshots.map((item) => [item.id, item]));
+  const agents = edit.state.agents
+    .filter((agent) => !entry.addedAgentIds.includes(agent.id))
+    .map((agent) => {
+      const prev = snapshots.get(agent.id);
+      return prev ? { ...agent, ...prev, ownConstraints: [...prev.ownConstraints] } : agent;
+    });
   edit.set({
     undoStack: edit.state.undoStack.slice(0, -1),
-    scheduled,
     turns,
     agents,
+    scheduled: edit.state.scheduled
+      .filter((event) => !entry.addedScheduleIds.includes(event.id))
+      .map((event) => (entry.prevUnfiredIds.includes(event.id) ? { ...event, fired: false } : event)),
     actionLog: edit.state.actionLog.slice(0, entry.logLength),
-    triageLatencies: edit.state.triageLatencies.slice(0, entry.triageLength),
-    drawerOpen: entry.prevDrawerOpen ?? edit.state.drawerOpen,
-    drawerTab: entry.prevDrawerTab ?? edit.state.drawerTab,
-    activeAgentId: entry.prevActiveAgentId ?? edit.state.activeAgentId,
-    focusTurnId: entry.prevFocusTurnId === undefined ? edit.state.focusTurnId : entry.prevFocusTurnId,
-    tailFollow: entry.prevTailFollow ?? edit.state.tailFollow,
+    decisionLatencies: edit.state.decisionLatencies.slice(0, entry.latencyLength),
+    activeAgentId: entry.prevActiveAgentId,
+    focusTurnId: entry.prevFocusTurnId,
     statusMessage: `undo ${entry.label}`,
   });
-}
-
-function dismissDiff(edit: Edit): void {
-  if (!edit.state.drawerOpen) {
-    edit.msg('diff already closed');
-    return;
-  }
-  const undo = blankUndo(edit, activeAgent(edit.state), 'dismiss', 'collapse diff');
-  edit.set({ drawerOpen: false });
-  pushUndo(edit, undo);
-  edit.msg('diff collapsed');
-}
-
-function toggleDiff(edit: Edit): void {
-  if (edit.state.drawerOpen && edit.state.drawerTab === 'diff') {
-    dismissDiff(edit);
-    return;
-  }
-  edit.set({ drawerOpen: true, drawerTab: 'diff' });
-  edit.msg('diff');
-}
-
-function cycleDrawer(edit: Edit): void {
-  const order: AppState['drawerTab'][] = ['diff', 'registers', 'metrics', 'notes'];
-  if (!edit.state.drawerOpen) {
-    edit.set({ drawerOpen: true, drawerTab: 'diff' });
-    edit.msg('diff');
-    return;
-  }
-  const index = order.indexOf(edit.state.drawerTab);
-  if (index === order.length - 1) {
-    edit.set({ drawerOpen: false });
-    edit.msg('drawer closed');
-    return;
-  }
-  const tab = order[index + 1] ?? 'diff';
-  edit.set({ drawerTab: tab });
-  edit.msg(tab);
-}
-
-function selectedTurns(edit: Edit): Turn[] {
-  const ids = selectionIds(edit.state);
-  const wanted = ids.length > 0 ? ids : edit.state.focusTurnId ? [edit.state.focusTurnId] : [];
-  return wanted
-    .map((id) => edit.state.turns.find((turn) => turn.id === id))
-    .filter((turn): turn is Turn => Boolean(turn));
 }
 
 function repeat(edit: Edit): void {
@@ -877,42 +772,57 @@ function repeat(edit: Edit): void {
     edit.msg('nothing to repeat');
     return;
   }
-  if (last.type === 'approve') {
-    approveFocused(edit, true);
+  if (last.type === 'pick') {
+    const turn = openDecision(focused(edit));
+    const option = turn?.decision?.options.find((item) => item.key === last.key) ?? (turn ? recommendedOption(turn) : undefined);
+    if (!turn || !option) {
+      edit.msg('nothing to decide here');
+      return;
+    }
+    resolveDecision(edit, turn, option, true);
     return;
   }
-  if (last.type === 'snippet') {
-    runSnippet(edit, last.id, true);
+  if (last.type === 'steer') {
+    sendDirective(edit, 'STEER', last.text, null, { asRepeat: true });
+    return;
+  }
+  if (last.type === 'constraint') {
+    sendDirective(edit, 'CONSTRAINT', last.text, null, { asRepeat: true });
     return;
   }
   if (last.type === 'pipe') {
     pipeSend(edit, true);
     return;
   }
-  const agent = activeAgent(edit.state);
-  if (!agent) return;
-  if (last.tag === 'REJECT') {
-    const turn =
-      edit.state.turns.find(
-        (item) => item.agentId === agent.id && item.approval && !item.approval.resolved,
-      ) ?? null;
-    if (!turn) {
-      edit.msg('nothing to reject');
-      return;
-    }
-    sendDirective(edit, 'REJECT', last.text, quoteTurn(agent.name, turn).body, {
-      approvalTurnId: turn.id,
-      asRepeat: true,
-    });
+  if (last.type === 'autonomy') {
+    cycleAutonomy(edit);
     return;
   }
-  if (last.tag === 'QUOTE') {
-    const turn = focusedTurn(edit.state);
-    const quote = turn ? quoteTurn(agent.name, turn).body : null;
-    sendDirective(edit, 'QUOTE', last.text, quote, { asRepeat: true });
+  if (last.type === 'pause') {
+    const agent = active(edit);
+    if (agent) togglePause(edit, agent.id, true);
     return;
   }
   sendDirective(edit, last.tag, last.text, null, { asRepeat: true });
+}
+
+function selectedTurns(edit: Edit): Turn[] {
+  const ids = selectionIds(edit.state);
+  const wanted = ids.length > 0 ? ids : edit.state.focusTurnId ? [edit.state.focusTurnId] : [];
+  return wanted.map((id) => edit.state.turns.find((turn) => turn.id === id)).filter((turn): turn is Turn => Boolean(turn));
+}
+
+function jumpPulse(edit: Edit, dir: 1 | -1): void {
+  if (edit.state.pulse.length === 0) {
+    edit.msg('pulse is empty');
+    return;
+  }
+  const index = Math.min(edit.state.pulse.length - 1, Math.max(0, edit.state.pulseIndex + dir));
+  const event = edit.state.pulse[index];
+  if (!event) return;
+  edit.set({ pulseIndex: index, drawerOpen: true, drawerTab: 'pulse' });
+  if (agentById(edit.state, event.agentId) && !agentById(edit.state, event.agentId)?.archived) focusAgent(edit, event.agentId);
+  edit.msg(event.text);
 }
 
 function copySummary(edit: Edit): void {
@@ -921,18 +831,33 @@ function copySummary(edit: Edit): void {
     notes: edit.state.notes.trim() ? `${edit.state.notes.trim()}\n---\n${text}` : text,
     copyRequest: text,
     drawerOpen: true,
-    drawerTab: 'notes',
+    drawerTab: 'telemetry',
   });
   edit.msg('summary copied');
 }
 
+function cycleDrawer(edit: Edit): void {
+  const order: AppState['drawerTab'][] = ['pulse', 'registers', 'telemetry'];
+  if (!edit.state.drawerOpen) {
+    edit.set({ drawerOpen: true, drawerTab: 'pulse' });
+    edit.msg('fleet pulse');
+    return;
+  }
+  const index = order.indexOf(edit.state.drawerTab);
+  if (index === order.length - 1) {
+    edit.set({ drawerOpen: false });
+    edit.msg('drawer closed');
+    return;
+  }
+  const tab = order[index + 1] ?? 'pulse';
+  edit.set({ drawerTab: tab });
+  edit.msg(tab === 'pulse' ? 'fleet pulse' : tab);
+}
+
 function runCommand(edit: Edit, raw: string): void {
   const trimmed = raw.trim();
-  const history = trimmed
-    ? [...edit.state.commandHistory, trimmed].slice(-50)
-    : edit.state.commandHistory;
   edit.set({
-    commandHistory: history,
+    commandHistory: trimmed ? [...edit.state.commandHistory, trimmed].slice(-50) : edit.state.commandHistory,
     commandHistoryIndex: null,
     mode: 'NORMAL',
     command: '',
@@ -945,18 +870,23 @@ function runCommand(edit: Edit, raw: string): void {
     case 'error':
       edit.msg(parsed.message);
       return;
-    case 'spawn':
-      spawnAgent(edit, parsed.name);
+    case 'mission':
+      spawnMission(edit, parsed.name);
       return;
     case 'broadcast':
-      sendBroadcast(edit, parsed.text, 'all');
+      broadcast(edit, parsed.text, 'all');
       return;
-    case 'kill':
-      stopAgent(edit);
+    case 'pause': {
+      const agent = active(edit);
+      if (agent) togglePause(edit, agent.id);
       return;
+    }
     case 'pace':
       edit.set({ pace: parsed.pace });
       edit.msg(`pace ${parsed.pace === 'PAUSED' ? 'pause' : parsed.pace.toLowerCase()}`);
+      return;
+    case 'zoom':
+      setZoom(edit, parsed.level);
       return;
     case 'drill':
       if (parsed.id == null) {
@@ -977,7 +907,7 @@ function runCommand(edit: Edit, raw: string): void {
       edit.set({ cheatsheetOpen: true });
       return;
     case 'notes':
-      edit.set({ drawerOpen: true, drawerTab: 'notes', notesArmed: true });
+      edit.set({ drawerOpen: true, drawerTab: 'telemetry', notesArmed: true });
       edit.msg('notes');
       return;
     case 'summary':
@@ -991,55 +921,96 @@ function runCommand(edit: Edit, raw: string): void {
 }
 
 function startDrill(edit: Edit, id: number): void {
-  const seed = buildDrill(id, edit.now);
-  if (!seed) {
+  const built = buildDrill(id, edit.now);
+  if (!built) {
     edit.msg('usage: :drill [1-5]');
     return;
   }
   const drill = drillById(id);
-  edit.state = install(
-    edit.state,
-    seed,
-    'DRILL',
-    id,
-    edit.now,
-    drill ? `drill ${id} · ${drill.title}` : `drill ${id}`,
-  );
+  edit.state = install(edit.state, built, 'DRILL', id, edit.now, drill ? `drill ${id} · ${drill.title}` : `drill ${id}`);
 }
 
 function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined): void {
+  const agent = active(edit);
+  const turn = focused(edit);
   switch (action) {
-    case 'motion.down':
-      moveFocus(edit, 1);
+    case 'stream.down':
+      moveStream(edit, 1);
       return;
-    case 'motion.up':
-      moveFocus(edit, -1);
+    case 'stream.up':
+      moveStream(edit, -1);
       return;
-    case 'motion.top': {
+    case 'stream.top': {
       const first = visibleTurns(edit.state)[0];
-      if (first) edit.set({ focusTurnId: first.id, tailFollow: false });
+      if (first) edit.set({ focusTurnId: first.id });
       return;
     }
-    case 'motion.bottom': {
+    case 'stream.bottom': {
       const turns = visibleTurns(edit.state);
       const last = turns[turns.length - 1];
-      if (last) edit.set({ focusTurnId: last.id, tailFollow: true });
+      if (last) edit.set({ focusTurnId: last.id });
       return;
     }
-    case 'agent.goto':
-      gotoSlot(edit, args?.slot);
+    case 'tree.prev':
+      moveTree(edit, -1);
       return;
-    case 'agent.prev':
-      neighbor(edit, -1);
+    case 'tree.next':
+      moveTree(edit, 1);
       return;
-    case 'agent.next':
-      neighbor(edit, 1);
+    case 'tree.parent': {
+      if (!agent?.parentId) {
+        edit.msg('already at a mission');
+        return;
+      }
+      focusAgent(edit, agent.parentId);
+      log(edit, { type: 'parent-jump', agentId: agent.parentId });
+      edit.msg(agentById(edit.state, agent.parentId)?.name ?? 'parent');
       return;
-    case 'agent.nextWaiting':
-      jumpWaiting(edit, 1);
+    }
+    case 'tree.child': {
+      const child = agent ? childrenOf(edit.state, agent.id)[0] : undefined;
+      if (!child) {
+        edit.msg('no sub-agent');
+        return;
+      }
+      if (agent) patchAgent(edit, agent.id, { folded: false });
+      focusAgent(edit, child.id);
+      log(edit, { type: 'child-jump', agentId: child.id });
+      edit.msg(child.name);
       return;
-    case 'agent.prevWaiting':
-      jumpWaiting(edit, -1);
+    }
+    case 'mission.goto':
+      gotoMission(edit, args?.slot);
+      return;
+    case 'attention.next':
+      jumpAttention(edit, 1);
+      return;
+    case 'attention.prev':
+      jumpAttention(edit, -1);
+      return;
+    case 'pulse.next':
+      jumpPulse(edit, 1);
+      return;
+    case 'pulse.prev':
+      jumpPulse(edit, -1);
+      return;
+    case 'fold.toggle':
+      if (agent) setFold(edit, !agent.folded);
+      return;
+    case 'fold.open':
+      setFold(edit, false);
+      return;
+    case 'fold.close':
+      setFold(edit, true);
+      return;
+    case 'zoom.out':
+      setZoom(edit, clampZoom(edit.state.zoom - 1));
+      return;
+    case 'zoom.in':
+      setZoom(edit, clampZoom(edit.state.zoom + 1));
+      return;
+    case 'zoom.set':
+      setZoom(edit, args?.level ?? 1);
       return;
     case 'drawer.cycle':
       cycleDrawer(edit);
@@ -1051,57 +1022,67 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
     case 'help.toggle':
       edit.set({ cheatsheetOpen: !edit.state.cheatsheetOpen });
       return;
-    case 'approve.focused':
-      approveFocused(edit);
+    case 'summary.copy':
+      copySummary(edit);
       return;
-    case 'approve.allLow':
-      approveAllLow(edit);
+    case 'compose.direct':
+      openCompose(edit, { tag: 'DIRECT' });
+      edit.msg('direct');
       return;
-    case 'reject.focused': {
-      const turn = focusedTurn(edit.state);
-      const agent = activeAgent(edit.state);
-      if (!turn?.approval || turn.approval.resolved || !agent) {
-        edit.msg('no proposal to reject — c to critique, i to answer');
+    case 'compose.reply': {
+      if (turn && agent) {
+        const quote = quoteTurn(agent.name, turn);
+        openCompose(edit, { tag: 'REPLY', quote: quote.body, quoteTitle: quote.title });
+      } else openCompose(edit, { tag: 'REPLY' });
+      edit.msg('reply');
+      return;
+    }
+    case 'compose.next':
+      openCompose(edit, { tag: 'REPLY', jumpNextOnSend: true, ...(turn && agent ? { quote: quoteTurn(agent.name, turn).body, quoteTitle: turn.title } : {}) });
+      edit.msg('reply, then next decision');
+      return;
+    case 'decision.recommended':
+      pickRecommended(edit);
+      return;
+    case 'decision.reject': {
+      if (!turn?.decision || turn.decision.resolved || !agent) {
+        edit.msg('no open decision — i to direct, r to steer');
         return;
       }
       const quote = quoteTurn(agent.name, turn);
-      openCompose(edit, {
-        tag: 'REJECT',
-        quote: quote.body,
-        quoteTitle: quote.title,
-        pendingApprovalTurnId: turn.id,
-      });
-      edit.msg('reject');
+      openCompose(edit, { tag: 'DIRECTION', quote: quote.body, quoteTitle: quote.title, pendingDecisionTurnId: turn.id });
+      edit.msg('your direction');
       return;
     }
-    case 'steer': {
-      const agent = activeAgent(edit.state);
+    case 'steer':
       if (!agent) return;
-      openCompose(edit, {
-        tag: 'STEER',
-        quote: `> ${agent.name} · ${agent.status} · ${agent.activity}`,
-        quoteTitle: agent.name,
-      });
+      openCompose(edit, { tag: 'STEER', quote: `> ${agent.name} · ${agent.phase} · ${agent.intent}`, quoteTitle: agent.name });
       edit.msg('steer');
       return;
-    }
-    case 'critique': {
-      const turn = focusedTurn(edit.state);
-      const agent = activeAgent(edit.state);
-      if (!turn || !agent) {
-        edit.msg('nothing to quote');
-        return;
-      }
-      const quote = quoteTurn(agent.name, turn);
-      openCompose(edit, { tag: 'QUOTE', quote: quote.body, quoteTitle: quote.title });
-      edit.msg('critique');
+    case 'constraint.add':
+      if (!agent) return;
+      openCompose(edit, {
+        tag: 'CONSTRAINT',
+        quote: constraintsOf(edit.state, agent.id).map((item) => `> ${item}`).join('\n') || '> no guardrails yet',
+        quoteTitle: agent.name,
+      });
+      edit.msg('guardrail');
       return;
-    }
-    case 'yank': {
-      const turn = focusedTurn(edit.state);
+    case 'autonomy.cycle':
+      cycleAutonomy(edit);
+      return;
+    case 'pause.toggle':
+      if (agent) togglePause(edit, agent.id);
+      return;
+    case 'pause.subtree':
+      pauseSubtree(edit);
+      return;
+    case 'priority.cycle':
+      cyclePriority(edit);
+      return;
+    case 'yank':
       yankTurns(edit, turn ? [turn] : []);
       return;
-    }
     case 'pipe.send':
       pipeSend(edit);
       return;
@@ -1111,51 +1092,35 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
         edit.msg('register empty');
         return;
       }
-      openCompose(edit, {
-        tag: 'PIPE',
-        text: 'note: ',
-        quote: reg.body,
-        quoteTitle: reg.label,
-      });
+      openCompose(edit, { tag: 'PIPE', text: 'note: ', quote: reg.body, quoteTitle: reg.label });
       edit.msg('pipe into compose');
       return;
     }
-    case 'fork.focused': {
-      const turn = focusedTurn(edit.state);
-      forkFrom(edit, turn ? [turn] : []);
+    case 'fork.child':
+      forkChild(edit, turn ? [turn] : []);
       return;
-    }
-    case 'fork.fresh':
-      edit.set({ mode: 'COMMAND', command: 'spawn ', commandCursor: 6, commandHistoryIndex: null });
-      edit.msg(':spawn');
-      return;
-    case 'stop':
-      stopAgent(edit);
-      return;
-    case 'archive':
-      archiveAgent(edit);
+    case 'fork.mission':
+      edit.set({ mode: 'COMMAND', command: 'mission ', commandCursor: 8, commandHistoryIndex: null });
+      edit.msg(':mission');
       return;
     case 'broadcast.all':
       openCompose(edit, { tag: 'BROADCAST', broadcastTarget: 'all' });
-      edit.msg('broadcast all');
+      edit.msg('broadcast missions');
       return;
-    case 'broadcast.running':
-      openCompose(edit, { tag: 'BROADCAST', broadcastTarget: 'running' });
-      edit.msg('broadcast running');
+    case 'broadcast.subtree':
+      openCompose(edit, { tag: 'BROADCAST', broadcastTarget: 'subtree' });
+      edit.msg('broadcast subtree');
       return;
-    case 'diff.toggle':
-      toggleDiff(edit);
+    case 'critique':
+      if (!turn || !agent) {
+        edit.msg('nothing to quote');
+        return;
+      }
+      openCompose(edit, { tag: 'CRITIQUE', quote: quoteTurn(agent.name, turn).body, quoteTitle: turn.title });
+      edit.msg('critique');
       return;
-    case 'diff.dismiss':
-      dismissDiff(edit);
-      return;
-    case 'snippet.test':
-    case 'snippet.simplify':
-    case 'snippet.explain':
-    case 'snippet.commit':
-    case 'snippet.plan':
-    case 'snippet.verify':
-      runSnippet(edit, snippetIdFromAction(action));
+    case 'archive':
+      archiveAgent(edit);
       return;
     case 'repeat':
       repeat(edit);
@@ -1163,74 +1128,38 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
     case 'undo':
       undo(edit);
       return;
-    case 'compose.prompt':
-      openCompose(edit, { tag: 'PROMPT' });
-      edit.msg('compose');
-      return;
-    case 'compose.reply': {
-      const turn = focusedTurn(edit.state);
-      const agent = activeAgent(edit.state);
-      if (!turn || !agent) {
-        openCompose(edit, { tag: 'REPLY' });
-        return;
-      }
-      const quote = quoteTurn(agent.name, turn);
-      openCompose(edit, { tag: 'REPLY', quote: quote.body, quoteTitle: quote.title });
-      edit.msg('reply');
-      return;
-    }
-    case 'compose.next':
-      openCompose(edit, { tag: 'PROMPT', jumpNextOnSend: true });
-      edit.msg('compose → next waiting on send');
-      return;
     case 'select.enter':
-    case 'select.line': {
-      const turn = focusedTurn(edit.state);
+    case 'select.line':
       if (!turn) {
-        edit.msg('no turn to select');
+        edit.msg('no signal to select');
         return;
       }
-      const linewise = action === 'select.line';
       edit.set({
         mode: 'SELECT',
         selectAnchorId: turn.id,
         selectHeadId: turn.id,
-        selectLinewise: linewise,
-        drawerOpen: linewise ? true : edit.state.drawerOpen,
-        drawerTab: linewise ? 'diff' : edit.state.drawerTab,
+        selectLinewise: action === 'select.line',
       });
-      edit.msg(linewise ? 'line select' : 'select');
+      edit.msg(action === 'select.line' ? 'line select' : 'select');
       return;
-    }
     case 'select.cancel':
       edit.set({ mode: 'NORMAL', selectAnchorId: null, selectHeadId: null });
       edit.msg('selection cleared');
       return;
     case 'select.down':
-    case 'select.up':
-    case 'select.top':
-    case 'select.bottom': {
+    case 'select.up': {
       const turns = visibleTurns(edit.state);
-      if (turns.length === 0) return;
-      let index = turns.findIndex((turn) => turn.id === edit.state.selectHeadId);
-      if (action === 'select.top') index = 0;
-      else if (action === 'select.bottom') index = turns.length - 1;
-      else if (index < 0) index = 0;
+      let index = turns.findIndex((item) => item.id === edit.state.selectHeadId);
+      if (index < 0) index = 0;
       else index = Math.min(turns.length - 1, Math.max(0, index + (action === 'select.down' ? 1 : -1)));
       const next = turns[index];
-      if (!next) return;
-      edit.set({ selectHeadId: next.id, focusTurnId: next.id, tailFollow: false });
+      if (next) edit.set({ selectHeadId: next.id, focusTurnId: next.id });
       return;
     }
     case 'select.critique': {
       const turns = selectedTurns(edit);
-      const agent = activeAgent(edit.state);
-      if (!agent || turns.length === 0) {
-        edit.msg('nothing selected');
-        return;
-      }
-      const body = turns.map((turn) => quoteTurn(agent.name, turn).body).join('\n');
-      openCompose(edit, { tag: 'QUOTE', quote: body, quoteTitle: `${turns.length} turns` });
+      if (!agent || turns.length === 0) return;
+      openCompose(edit, { tag: 'CRITIQUE', quote: turns.map((item) => quoteTurn(agent.name, item).body).join('\n'), quoteTitle: `${turns.length} signals` });
       return;
     }
     case 'select.yank':
@@ -1238,24 +1167,10 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
       edit.set({ mode: 'NORMAL', selectAnchorId: null, selectHeadId: null });
       return;
     case 'select.fork':
-      forkFrom(edit, selectedTurns(edit));
+      forkChild(edit, selectedTurns(edit));
       return;
-    case 'select.approve': {
-      const turns = selectedTurns(edit).filter((turn) => turn.approval && !turn.approval.resolved);
-      if (turns.length === 0) {
-        edit.msg('nothing to approve in the selection');
-        return;
-      }
-      for (const turn of turns) approveTurn(edit, turn, { quiet: true });
-      edit.set({ mode: 'NORMAL', selectAnchorId: null, selectHeadId: null });
-      edit.msg(`approved ${turns.length}`);
-      return;
-    }
     case 'command.open':
       edit.set({ mode: 'COMMAND', command: '', commandCursor: 0, commandHistoryIndex: null });
-      return;
-    case 'summary.copy':
-      copySummary(edit);
       return;
     default: {
       const _never: never = action;
@@ -1265,36 +1180,15 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
 }
 
 function insertAt(text: string, cursor: number, chunk: string): { text: string; cursor: number } {
-  return {
-    text: text.slice(0, cursor) + chunk + text.slice(cursor),
-    cursor: cursor + chunk.length,
-  };
+  return { text: text.slice(0, cursor) + chunk + text.slice(cursor), cursor: cursor + chunk.length };
 }
-
 function backspaceAt(text: string, cursor: number): { text: string; cursor: number } {
   if (cursor <= 0) return { text, cursor };
   return { text: text.slice(0, cursor - 1) + text.slice(cursor), cursor: cursor - 1 };
 }
-
 function deleteAt(text: string, cursor: number): { text: string; cursor: number } {
   if (cursor >= text.length) return { text, cursor };
   return { text: text.slice(0, cursor) + text.slice(cursor + 1), cursor };
-}
-
-function moveLine(text: string, cursor: number, dir: -1 | 1): number {
-  if (dir < 0) {
-    const lineStart = text.lastIndexOf('\n', Math.max(0, cursor - 1)) + 1;
-    if (lineStart <= 0) return 0;
-    const prevStart = text.lastIndexOf('\n', lineStart - 2) + 1;
-    const col = cursor - lineStart;
-    return Math.min(prevStart + col, lineStart - 1);
-  }
-  const lineStart = text.lastIndexOf('\n', Math.max(0, cursor - 1)) + 1;
-  const lineEnd = text.indexOf('\n', cursor);
-  if (lineEnd < 0) return text.length;
-  const nextBreak = text.indexOf('\n', lineEnd + 1);
-  const nextEnd = nextBreak < 0 ? text.length : nextBreak;
-  return Math.min(lineEnd + 1 + (cursor - lineStart), nextEnd);
 }
 
 function acceptCompletion(edit: Edit): boolean {
@@ -1302,11 +1196,10 @@ function acceptCompletion(edit: Edit): boolean {
   if (!completion) return false;
   const choice = `${completion.items[completion.index] ?? ''} `;
   const { text, cursor } = edit.state.compose;
-  const next = text.slice(0, completion.start) + choice + text.slice(cursor);
   edit.set({
     compose: {
       ...edit.state.compose,
-      text: next,
+      text: text.slice(0, completion.start) + choice + text.slice(cursor),
       cursor: completion.start + choice.length,
       acIndex: 0,
       acToken: '',
@@ -1318,108 +1211,43 @@ function acceptCompletion(edit: Edit): boolean {
 function cycleCompletion(edit: Edit, dir: number): boolean {
   const completion = completionOf(edit.state);
   if (!completion) return false;
-  const index = (completion.index + dir + completion.items.length) % completion.items.length;
   edit.set({
-    compose: { ...edit.state.compose, acIndex: index, acToken: completion.token },
+    compose: {
+      ...edit.state.compose,
+      acIndex: (completion.index + dir + completion.items.length) % completion.items.length,
+      acToken: completion.token,
+    },
   });
   return true;
 }
 
 function handleComposeKey(edit: Edit, key: string): void {
   const compose = edit.state.compose;
-  if (key === '<CR>') {
-    sendCompose(edit);
+  if (key === '<CR>') return sendCompose(edit);
+  if (key === '<S-CR>') return edit.set({ compose: { ...compose, ...insertAt(compose.text, compose.cursor, '\n') } });
+  if (key === '<BS>') return edit.set({ compose: { ...compose, ...backspaceAt(compose.text, compose.cursor) } });
+  if (key === '<Del>') return edit.set({ compose: { ...compose, ...deleteAt(compose.text, compose.cursor) } });
+  if (key === '<Left>') return edit.set({ compose: { ...compose, cursor: Math.max(0, compose.cursor - 1) } });
+  if (key === '<Right>') return edit.set({ compose: { ...compose, cursor: Math.min(compose.text.length, compose.cursor + 1) } });
+  if (key === '<Tab>') {
+    if (!acceptCompletion(edit)) cycleCompletion(edit, 1);
     return;
   }
-  if (key === '<S-CR>') {
-    const next = insertAt(compose.text, compose.cursor, '\n');
-    edit.set({ compose: { ...compose, ...next } });
-    return;
-  }
-  if (key === '<BS>') {
-    edit.set({ compose: { ...compose, ...backspaceAt(compose.text, compose.cursor) } });
-    return;
-  }
-  if (key === '<Del>') {
-    edit.set({ compose: { ...compose, ...deleteAt(compose.text, compose.cursor) } });
-    return;
-  }
-  if (key === '<Left>') {
-    edit.set({ compose: { ...compose, cursor: Math.max(0, compose.cursor - 1) } });
-    return;
-  }
-  if (key === '<Right>') {
-    edit.set({ compose: { ...compose, cursor: Math.min(compose.text.length, compose.cursor + 1) } });
-    return;
-  }
-  if (key === '<Home>') {
-    const lineStart = compose.text.lastIndexOf('\n', Math.max(0, compose.cursor - 1)) + 1;
-    edit.set({ compose: { ...compose, cursor: lineStart } });
-    return;
-  }
-  if (key === '<End>') {
-    const lineEnd = compose.text.indexOf('\n', compose.cursor);
-    edit.set({ compose: { ...compose, cursor: lineEnd < 0 ? compose.text.length : lineEnd } });
-    return;
-  }
-  if (key === '<Up>' || key === '<C-p>') {
-    if (!cycleCompletion(edit, -1)) {
-      edit.set({ compose: { ...compose, cursor: moveLine(compose.text, compose.cursor, -1) } });
-    }
-    return;
-  }
-  if (key === '<Down>' || key === '<C-n>') {
-    if (!cycleCompletion(edit, 1)) {
-      edit.set({ compose: { ...compose, cursor: moveLine(compose.text, compose.cursor, 1) } });
-    }
-    return;
-  }
-  if (key === '<Tab>' || key === '<S-Tab>') {
-    if (key === '<S-Tab>') cycleCompletion(edit, -1);
-    else if (!acceptCompletion(edit)) cycleCompletion(edit, 1);
-    return;
-  }
+  if (key === '<S-Tab>' || key === '<C-p>') return void cycleCompletion(edit, -1);
+  if (key === '<C-n>') return void cycleCompletion(edit, 1);
   if (key === '<Space>' || key.length === 1) {
-    const chunk = key === '<Space>' ? ' ' : key;
-    edit.set({ compose: { ...compose, ...insertAt(compose.text, compose.cursor, chunk) } });
+    edit.set({ compose: { ...compose, ...insertAt(compose.text, compose.cursor, key === '<Space>' ? ' ' : key) } });
   }
 }
 
 function handleCommandKey(edit: Edit, key: string): void {
   const text = edit.state.command;
   const cursor = edit.state.commandCursor;
-  if (key === '<CR>') {
-    runCommand(edit, text);
-    return;
-  }
+  if (key === '<CR>') return runCommand(edit, text);
   if (key === '<BS>') {
-    if (cursor === 0 && text === '') {
-      edit.set({ mode: 'NORMAL' });
-      return;
-    }
+    if (cursor === 0 && text === '') return edit.set({ mode: 'NORMAL' });
     const next = backspaceAt(text, cursor);
     edit.set({ command: next.text, commandCursor: next.cursor, commandHistoryIndex: null });
-    return;
-  }
-  if (key === '<Del>') {
-    const next = deleteAt(text, cursor);
-    edit.set({ command: next.text, commandCursor: next.cursor });
-    return;
-  }
-  if (key === '<Left>') {
-    edit.set({ commandCursor: Math.max(0, cursor - 1) });
-    return;
-  }
-  if (key === '<Right>') {
-    edit.set({ commandCursor: Math.min(text.length, cursor + 1) });
-    return;
-  }
-  if (key === '<Home>') {
-    edit.set({ commandCursor: 0 });
-    return;
-  }
-  if (key === '<End>') {
-    edit.set({ commandCursor: text.length });
     return;
   }
   if (key === '<Tab>') {
@@ -1438,13 +1266,9 @@ function handleCommandKey(edit: Edit, key: string): void {
       return;
     }
     if (current == null) return;
-    const index = current + 1;
-    if (index >= history.length) {
-      edit.set({ command: '', commandCursor: 0, commandHistoryIndex: null });
-      return;
-    }
-    const command = history[index] ?? '';
-    edit.set({ command, commandCursor: command.length, commandHistoryIndex: index });
+    if (current + 1 >= history.length) return edit.set({ command: '', commandCursor: 0, commandHistoryIndex: null });
+    const command = history[current + 1] ?? '';
+    edit.set({ command, commandCursor: command.length, commandHistoryIndex: current + 1 });
     return;
   }
   if (key === '<Space>' || key.length === 1) {
@@ -1460,14 +1284,11 @@ function handleSearchKey(edit: Edit, key: string): void {
     return;
   }
   if (key === '<BS>') {
-    const next = backspaceAt(edit.state.search, edit.state.search.length);
-    edit.set({ search: next.text, streamFilter: next.text });
+    const next = edit.state.search.slice(0, -1);
+    edit.set({ search: next, streamFilter: next });
     return;
   }
-  if (key === '<Up>' || key === '<Down>') {
-    moveFocus(edit, key === '<Down>' ? 1 : -1);
-    return;
-  }
+  if (key === '<Up>' || key === '<Down>') return moveStream(edit, key === '<Down>' ? 1 : -1);
   if (key === '<Space>' || key.length === 1) {
     const search = edit.state.search + (key === '<Space>' ? ' ' : key);
     edit.set({ search, streamFilter: search });
@@ -1475,39 +1296,12 @@ function handleSearchKey(edit: Edit, key: string): void {
 }
 
 function escapeTo(state: AppState): AppState {
-  const cleared = {
-    pendingKeys: [] as string[],
-    pendingResolvable: false,
-    resolvableLabel: null as string | null,
-    whichKey: null,
-    showcmd: '',
-    notesFocused: false,
-    notesArmed: false,
-  };
-  if (state.mode === 'COMPOSE') {
-    return { ...state, ...cleared, mode: 'NORMAL', compose: emptyCompose(), statusMessage: 'compose canceled' };
-  }
-  if (state.mode === 'COMMAND') {
-    return { ...state, ...cleared, mode: 'NORMAL', command: '', commandCursor: 0, statusMessage: '' };
-  }
-  if (state.mode === 'SEARCH') {
-    return { ...state, ...cleared, mode: 'NORMAL', search: '', streamFilter: '', statusMessage: 'search cleared' };
-  }
-  if (state.mode === 'SELECT') {
-    return {
-      ...state,
-      ...cleared,
-      mode: 'NORMAL',
-      selectAnchorId: null,
-      selectHeadId: null,
-      statusMessage: 'selection cleared',
-    };
-  }
-  return {
-    ...state,
-    ...cleared,
-    statusMessage: state.pendingKeys.length > 0 ? 'cleared' : state.statusMessage,
-  };
+  const cleared = { pendingKeys: [] as string[], pendingResolvable: false, resolvableLabel: null, whichKey: null, showcmd: '', notesFocused: false, notesArmed: false };
+  if (state.mode === 'COMPOSE') return { ...state, ...cleared, mode: 'NORMAL', compose: emptyCompose(), statusMessage: 'compose canceled' };
+  if (state.mode === 'COMMAND') return { ...state, ...cleared, mode: 'NORMAL', command: '', commandCursor: 0, statusMessage: '' };
+  if (state.mode === 'SEARCH') return { ...state, ...cleared, mode: 'NORMAL', search: '', streamFilter: '', statusMessage: 'search cleared' };
+  if (state.mode === 'SELECT') return { ...state, ...cleared, mode: 'NORMAL', selectAnchorId: null, selectHeadId: null, statusMessage: 'selection cleared' };
+  return { ...state, ...cleared, statusMessage: state.pendingKeys.length > 0 ? 'cleared' : state.statusMessage };
 }
 
 export function handleKey(state: AppState, key: string, now: number): AppState {
@@ -1534,13 +1328,10 @@ export function handleKey(state: AppState, key: string, now: number): AppState {
     return recorded;
   }
   if (recorded.drillOverlay) {
-    if (key === '<Esc>' || key === 'q' || key === '<CR>') {
-      return { ...recorded, drillOverlay: false, statusMessage: 'drill complete' };
-    }
+    if (key === '<Esc>' || key === 'q' || key === '<CR>') return { ...recorded, drillOverlay: false, statusMessage: 'drill complete' };
     return recorded;
   }
   if (key === '<Esc>') return escapeTo(recorded);
-
   if (recorded.mode === 'COMPOSE') {
     const edit = new Edit(recorded, now);
     handleComposeKey(edit, key);
@@ -1556,7 +1347,10 @@ export function handleKey(state: AppState, key: string, now: number): AppState {
     handleSearchKey(edit, key);
     return finish(edit.state);
   }
-
+  if (recorded.mode === 'NORMAL' && recorded.pendingKeys.length === 0 && (key === '1' || key === '2' || key === '3')) {
+    const edit = new Edit(recorded, now);
+    if (pickKey(edit, key)) return finish(edit.state);
+  }
   const result = feedKey(BINDINGS, recorded.mode, recorded.pendingKeys, key);
   if (result.type === 'pending') {
     return {
@@ -1568,12 +1362,7 @@ export function handleKey(state: AppState, key: string, now: number): AppState {
       showcmd: result.showcmd,
     };
   }
-  if (result.type === 'unbound') {
-    return {
-      ...clearChord(recorded),
-      statusMessage: result.message || recorded.statusMessage,
-    };
-  }
+  if (result.type === 'unbound') return { ...clearChord(recorded), statusMessage: result.message || recorded.statusMessage };
   const edit = new Edit(clearChord(recorded, result.showcmd), now);
   applyAction(edit, result.action, result.args);
   return finish(edit.state);
@@ -1601,23 +1390,27 @@ export function reducer(state: AppState, event: AppEvent): AppState {
         const next = insertAt(state.compose.text, state.compose.cursor, text);
         edit.set({ compose: { ...state.compose, ...next } });
       } else if (state.mode === 'COMMAND') {
-        const flat = text.replace(/\n/g, ' ');
-        const next = insertAt(state.command, state.commandCursor, flat);
+        const next = insertAt(state.command, state.commandCursor, text.replace(/\n/g, ' '));
         edit.set({ command: next.text, commandCursor: next.cursor });
       } else if (state.mode === 'SEARCH') {
-        const flat = text.replace(/\n/g, ' ');
-        const search = state.search + flat;
+        const search = state.search + text.replace(/\n/g, ' ');
         edit.set({ search, streamFilter: search });
       }
       return edit.state;
     }
     case 'FOCUS_TURN': {
-      const turn = state.turns.find((item) => item.id === event.turnId);
-      if (!turn || turn.agentId !== state.activeAgentId) return state;
-      if (state.mode === 'SELECT') {
-        return { ...state, now: event.now, focusTurnId: turn.id, selectHeadId: turn.id, tailFollow: false };
-      }
-      return { ...state, now: event.now, focusTurnId: turn.id, tailFollow: false };
+      const turn = state.turns.find((item) => item.id === event.turnId && item.agentId === state.activeAgentId);
+      if (!turn) return state;
+      if (state.mode === 'SELECT') return { ...state, now: event.now, focusTurnId: turn.id, selectHeadId: turn.id };
+      return { ...state, now: event.now, focusTurnId: turn.id };
+    }
+    case 'GOTO': {
+      const agent = state.agents.find((item) => item.id === event.agentId && !item.archived);
+      if (!agent) return state;
+      const edit = new Edit(state, event.now);
+      focusAgent(edit, agent.id);
+      edit.msg(agent.name);
+      return finish(edit.state);
     }
     case 'NOTES':
       return { ...state, notes: event.text };
@@ -1626,47 +1419,25 @@ export function reducer(state: AppState, event: AppEvent): AppState {
     case 'NOTES_ARM_CONSUMED':
       return { ...state, notesArmed: false };
     case 'CONSUME_COPY':
-      return {
-        ...state,
-        copyRequest: null,
-        statusMessage: event.ok ? 'summary copied' : 'summary appended to notes',
-      };
-    case 'GOTO': {
-      const agent = state.agents.find((item) => item.id === event.agentId && !item.archived);
-      if (!agent) return state;
-      const edit = new Edit(state, event.now);
-      focusAgent(edit, agent.id);
-      edit.msg(`${agent.slot} ${agent.name}`);
-      return finish(edit.state);
+      return { ...state, copyRequest: null, statusMessage: event.ok ? 'summary copied' : 'summary appended to notes' };
+    case 'PACE_CYCLE': {
+      const order = ['SLOW', 'NORMAL', 'CHAOS', 'PAUSED'] as const;
+      const pace = order[(order.indexOf(state.pace) + 1) % order.length] ?? 'NORMAL';
+      return { ...state, now: event.now, pace, statusMessage: `pace ${pace === 'PAUSED' ? 'pause' : pace.toLowerCase()}` };
     }
     case 'COMMAND': {
       const edit = new Edit(state, event.now);
       runCommand(edit, event.line);
       return finish(edit.state);
     }
-    case 'DRAWER': {
-      if (event.tab == null) {
-        return { ...state, now: event.now, drawerOpen: !state.drawerOpen };
-      }
-      const closing = state.drawerOpen && state.drawerTab === event.tab;
+    case 'DRAWER':
+      if (event.tab == null) return { ...state, now: event.now, drawerOpen: !state.drawerOpen };
       return {
         ...state,
         now: event.now,
-        drawerOpen: !closing,
+        drawerOpen: !(state.drawerOpen && state.drawerTab === event.tab),
         drawerTab: event.tab,
       };
-    }
-    case 'PACE_CYCLE': {
-      const order = ['SLOW', 'NORMAL', 'CHAOS', 'PAUSED'] as const;
-      const index = order.indexOf(state.pace);
-      const pace = order[(index + 1) % order.length] ?? 'NORMAL';
-      return {
-        ...state,
-        now: event.now,
-        pace,
-        statusMessage: `pace ${pace === 'PAUSED' ? 'pause' : pace.toLowerCase()}`,
-      };
-    }
     default: {
       const _never: never = event;
       return _never;

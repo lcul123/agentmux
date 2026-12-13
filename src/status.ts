@@ -1,17 +1,28 @@
-import type { AgentStatus, Pace } from './types';
+import type { Autonomy, Pace, Phase, Priority } from './types';
 
-export function isWaiting(status: AgentStatus): boolean {
-  return status === 'APPROVAL' || status === 'NEEDS_INPUT' || status === 'ERROR';
+export const PHASE_LABEL: Record<Phase, string> = {
+  PLANNING: 'PLANNING',
+  DELEGATING: 'DELEGATING',
+  EXECUTING: 'EXECUTING',
+  VERIFYING: 'VERIFYING',
+  DECISION: 'DECISION',
+  BLOCKED: 'BLOCKED',
+  COMPLETE: 'COMPLETE',
+};
+
+export const AUTONOMY_ORDER: Autonomy[] = ['AUTONOMOUS', 'CHECKPOINT', 'COLLABORATIVE'];
+
+export const PRIORITY_ORDER: Priority[] = ['HIGH', 'NORMAL', 'BACKGROUND'];
+
+export function nextAutonomy(value: Autonomy): Autonomy {
+  const index = AUTONOMY_ORDER.indexOf(value);
+  return AUTONOMY_ORDER[(index + 1) % AUTONOMY_ORDER.length] ?? 'AUTONOMOUS';
 }
 
-export const STATUS_LABEL: Record<AgentStatus, string> = {
-  NEEDS_INPUT: 'NEEDS INPUT',
-  APPROVAL: 'APPROVAL',
-  RUNNING: 'RUNNING',
-  ERROR: 'ERROR',
-  DONE: 'DONE',
-  IDLE: 'IDLE',
-};
+export function nextPriority(value: Priority): Priority {
+  const index = PRIORITY_ORDER.indexOf(value);
+  return PRIORITY_ORDER[(index + 1) % PRIORITY_ORDER.length] ?? 'NORMAL';
+}
 
 export const PACE_SCALE: Record<Exclude<Pace, 'PAUSED'>, number> = {
   SLOW: 2.6,
@@ -21,7 +32,8 @@ export const PACE_SCALE: Record<Exclude<Pace, 'PAUSED'>, number> = {
 
 export const PACE_ORDER: Pace[] = ['SLOW', 'NORMAL', 'CHAOS', 'PAUSED'];
 
-export function nextPace(pace: Pace): Pace {
-  const i = PACE_ORDER.indexOf(pace);
-  return PACE_ORDER[(i + 1) % PACE_ORDER.length] ?? 'NORMAL';
-}
+export const ZOOM_LABEL = {
+  1: 'SIGNAL',
+  2: 'REASONING',
+  3: 'TRACE',
+} as const;

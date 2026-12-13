@@ -1,124 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { Agent } from '../types';
+import { constraintsOf, treeRows, visibleTurns } from '../state/view';
 import { createInitialState, handleKey, tick } from '../state/reduce';
-import { approvalReply, broadcastReply, directiveReply, snippetReply } from './respond';
-
-function agent(partial: Partial<Agent> & Pick<Agent, 'id' | 'name' | 'status' | 'task'>): Agent {
-  return {
-    slot: 1,
-    role: 'test',
-    activity: 'idle',
-    unread: 0,
-    archived: false,
-    epoch: 0,
-    pendingQuestion: null,
-    attentionSince: null,
-    ...partial,
-  };
-}
-
-describe('simulation replies', () => {
-  it('quotes tokens and the pending question when answering', () => {
-    const ui = agent({
-      id: 'ui-perf',
-      name: 'ui-perf',
-      status: 'NEEDS_INPUT',
-      task: 'virtualize the agent stream',
-      pendingQuestion: 'Should session refresh tokens rotate on every request or only on expiry?',
-    });
-    const reply = directiveReply(ui, 'PROMPT', 'only on expiry — see @auth.ts and #api-tests !test');
-    expect(reply.status).toBe('RUNNING');
-    expect(reply.pendingQuestion).toBeNull();
-    const body = reply.turns[0]?.body ?? '';
-    expect(body).toContain('only on expiry');
-    expect(body).toContain('@auth.ts');
-    expect(body).toContain('#api-tests');
-    expect(body).toContain('!test');
-    expect(body).toContain('rotate on every request or only on expiry');
-  });
-
-  it('pivots a running agent on a steer and revises after a rejection', () => {
-    const auth = agent({
-      id: 'auth-refactor',
-      name: 'auth-refactor',
-      status: 'RUNNING',
-      task: 'refresh-token rotation',
-    });
-    const steer = directiveReply(auth, 'STEER', 'stop rewriting the store');
-    expect(steer.status).toBe('RUNNING');
-    expect(steer.activity).toContain('stop rewriting');
-    expect(steer.turns[0]?.body).toContain('stop rewriting the store');
-    const reject = directiveReply(auth, 'REJECT', 'that drops a live column');
-    expect(reject.turns[0]?.body).toContain('Rejection noted');
-    expect(reject.turns[0]?.body).toContain('live column');
-    expect(reject.status).toBe('RUNNING');
-  });
-
-  it('turns snippets and approvals into the next concrete state', () => {
-    const api = agent({ id: 'api-tests', name: 'api-tests', status: 'RUNNING', task: 'coverage' });
-    const suite = snippetReply(api, 'test');
-    expect(suite.status).toBe('APPROVAL');
-    expect(suite.turns.some((turn) => turn.body.includes('full test suite'))).toBe(true);
-    expect(suite.turns.some((turn) => turn.approval?.risk === 'low')).toBe(true);
-    const plan = snippetReply(api, 'plan');
-    expect(plan.status).toBe('NEEDS_INPUT');
-    expect(plan.turns[0]?.body).toContain('1. Pin the invariant');
-    const approved = approvalReply(api, {
-      id: 't',
-      agentId: api.id,
-      kind: 'approval',
-      title: 'hunk',
-      body: 'body',
-      from: 'agent',
-      at: 0,
-      approval: { risk: 'high', summary: 'drop users.legacy_session' },
-      diff: { file: 'migrations/004_sessions.sql', header: '@@', lines: [] },
-    });
-    expect(approved.turns[0]?.body).toContain('high-risk');
-    expect(approved.status).toBe('RUNNING');
-  });
-
-  it('freezes every agent that hears a freeze broadcast', () => {
-    const running = agent({ id: 'api-tests', name: 'api-tests', status: 'RUNNING', task: 'coverage' });
-    const frozen = broadcastReply(running, 'feature freeze — no new edits');
-    expect(frozen.status).toBe('IDLE');
-    expect(frozen.activity).toContain('frozen');
-    const ack = broadcastReply(running, 'use the expiry rule');
-    expect(ack.status).toBe('RUNNING');
-  });
-});
-
-describe('simulation clock', () => {
-  it('emits a scripted beat in normal pace and sooner in chaos', () => {
-    const slow = tick(createInitialState(0), 2000);
-    expect(slow.turns.some((turn) => turn.title === 'expiry fixture compiled')).toBe(false);
-    const chaos = handleKey(createInitialState(0), ':', 1);
-    const typed = handleKey(typeLine(chaos, 'pace chaos', 2), '<CR>', 30);
-    const fired = tick(typed, 2000);
-    expect(fired.pace).toBe('CHAOS');
-    expect(fired.turns.some((turn) => turn.title === 'expiry fixture compiled')).toBe(true);
-  });
-
-  it('does not advance while paused', () => {
-    let state = typeCommand(createInitialState(0), 'pace pause');
-    const before = state.turns.length;
-    state = tick(state, 50_000);
-    expect(state.pace).toBe('PAUSED');
-    expect(state.turns).toHaveLength(before);
-  });
-
-  it('cancels ambient beats when the agent is steered', () => {
-    let state = createInitialState(0);
-    state = handleKey(state, '2', 10);
-    state = handleKey(state, 'r', 20);
-    state = typeLine(state, 'stop expanding fixtures', 30);
-    state = handleKey(state, '<CR>', 40);
-    state = tick(state, 50_000);
-    expect(state.turns.some((turn) => turn.title === 'expiry fixture compiled')).toBe(false);
-    expect(state.turns.some((turn) => turn.body.includes('stop expanding fixtures'))).toBe(true);
-    expect(state.agents.find((agent) => agent.id === 'api-tests')?.status).toBe('RUNNING');
-  });
-});
+import { directiveReply } from './respond';
+import type { AgentNode } from '../types';
 
 function typeLine(state: ReturnType<typeof createInitialState>, text: string, now: number) {
   let next = state;
@@ -130,6 +14,79 @@ function typeLine(state: ReturnType<typeof createInitialState>, text: string, no
   return next;
 }
 
-function typeCommand(state: ReturnType<typeof createInitialState>, line: string) {
-  return handleKey(typeLine(handleKey(state, ':', 1), line, 2), '<CR>', 50);
+function command(state: ReturnType<typeof createInitialState>, line: string) {
+  return handleKey(typeLine(handleKey(state, ':', 1), line, 2), '<CR>', 40);
+}
+
+describe('agent replies', () => {
+  const agent = {
+    id: 'payments-v2',
+    name: 'payments-v2',
+    goal: 'idempotent writes',
+    phase: 'EXECUTING',
+    progress: 40,
+    intent: 'working',
+  } as AgentNode;
+
+  it('steers without pretending to restart the mission', () => {
+    const reply = directiveReply(agent, 'STEER', 'stop assuming a 30-day retry window @stripe-replay-fuzzer');
+    expect(reply.intent).toContain('30-day');
+    expect(reply.turns[0]?.body).toContain('not restarting');
+    expect(reply.turns[0]?.body).toContain('@stripe-replay-fuzzer');
+  });
+
+  it('names a guardrail as binding on sub-agents', () => {
+    const reply = directiveReply(agent, 'CONSTRAINT', 'No breaking API changes');
+    expect(reply.turns[0]?.body).toContain('every sub-agent');
+    expect(reply.turns[0]?.body).toContain('No breaking API changes');
+  });
+});
+
+describe('fleet clock', () => {
+  it('spawns a sub-agent on its own, sooner in chaos, and not while paused', () => {
+    const idle = tick(createInitialState(0), 2000);
+    expect(idle.agents.some((agent) => agent.id === 'migration-dry-run')).toBe(false);
+    const chaos = tick(command(createInitialState(0), 'pace chaos'), 2000);
+    expect(chaos.agents.some((agent) => agent.id === 'migration-dry-run')).toBe(true);
+    const paused = tick(command(createInitialState(0), 'pace pause'), 50_000);
+    expect(paused.agents.some((agent) => agent.id === 'migration-dry-run')).toBe(false);
+  });
+
+  it('drops a mission’s queued spawn when that mission is steered', () => {
+    let state = createInitialState(0);
+    state = handleKey(state, 'r', 10);
+    state = typeLine(state, 'hold the backfill', 20);
+    state = handleKey(state, '<CR>', 40);
+    state = tick(state, 50_000);
+    expect(state.agents.some((agent) => agent.id === 'migration-dry-run')).toBe(false);
+    expect(state.turns.some((turn) => turn.body.includes('hold the backfill'))).toBe(true);
+  });
+});
+
+describe('signal zoom and tree', () => {
+  it('hides trace until zoom 3 and folds sub-agents away', () => {
+    let state = createInitialState(0);
+    state = handleKey(state, '1', 1);
+    const hidden = visibleTurns(state).some((turn) => turn.level === 3);
+    expect(hidden).toBe(false);
+    state = press(state, 'gc', 2);
+    expect(state.activeAgentId).toBe('idempotency-prover');
+    state = press(state, 'z3', 5);
+    expect(state.zoom).toBe(3);
+    expect(visibleTurns(state).some((turn) => turn.kind === 'trace')).toBe(true);
+    state = press(state, 'gp', 8);
+    state = press(state, 'zc', 10);
+    expect(treeRows(state).some((row) => row.agent.id === 'idempotency-prover')).toBe(false);
+    expect(constraintsOf(state, 'stripe-replay-fuzzer')).toContain('Keep p99 < 40ms');
+  });
+});
+
+function press(state: ReturnType<typeof createInitialState>, keys: string, now: number) {
+  let next = state;
+  let t = now;
+  for (const key of keys) {
+    next = handleKey(next, key, t);
+    t += 1;
+  }
+  return next;
 }

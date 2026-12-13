@@ -1,10 +1,11 @@
-import type { Pace } from '../types';
+import type { Pace, Zoom } from '../types';
 
 export type ParsedCommand =
-  | { type: 'spawn'; name: string }
+  | { type: 'mission'; name: string }
   | { type: 'broadcast'; text: string }
-  | { type: 'kill' }
+  | { type: 'pause' }
   | { type: 'pace'; pace: Pace }
+  | { type: 'zoom'; level: Zoom }
   | { type: 'drill'; id?: number }
   | { type: 'freeplay' }
   | { type: 'reset' }
@@ -29,18 +30,23 @@ export function parseCommand(raw: string): ParsedCommand {
   const name = (space === -1 ? line : line.slice(0, space)).toLowerCase();
   const rest = space === -1 ? '' : line.slice(space + 1).trim();
   switch (name) {
-    case 'spawn':
-      if (!rest) return { type: 'error', message: 'usage: :spawn <name>' };
-      return { type: 'spawn', name: rest };
+    case 'mission':
+      if (!rest) return { type: 'error', message: 'usage: :mission <name>' };
+      return { type: 'mission', name: rest };
     case 'broadcast':
       if (!rest) return { type: 'error', message: 'usage: :broadcast <msg>' };
       return { type: 'broadcast', text: rest };
-    case 'kill':
-      return { type: 'kill' };
+    case 'pause':
+      return { type: 'pause' };
     case 'pace': {
       const pace = PACE[rest.toLowerCase()];
       if (!pace) return { type: 'error', message: 'usage: :pace slow|normal|chaos|pause' };
       return { type: 'pace', pace };
+    }
+    case 'zoom': {
+      const level = Number(rest);
+      if (level !== 1 && level !== 2 && level !== 3) return { type: 'error', message: 'usage: :zoom 1|2|3' };
+      return { type: 'zoom', level };
     }
     case 'drill': {
       if (!rest) return { type: 'drill' };
@@ -63,7 +69,7 @@ export function parseCommand(raw: string): ParsedCommand {
   }
 }
 
-const ROOTS = ['spawn', 'broadcast', 'kill', 'pace', 'drill', 'freeplay', 'reset', 'help', 'notes', 'summary'];
+const ROOTS = ['mission', 'broadcast', 'pause', 'pace', 'zoom', 'drill', 'freeplay', 'reset', 'help', 'notes', 'summary'];
 const PACES = ['slow', 'normal', 'chaos', 'pause'];
 
 export function completeCommand(command: string): string {
@@ -75,6 +81,11 @@ export function completeCommand(command: string): string {
       const idx = PACES.findIndex((pace) => pace.startsWith(arg));
       const next = PACES[(idx < 0 ? 0 : idx + 1) % PACES.length] ?? 'slow';
       return `pace ${next}`;
+    }
+    if (head === 'zoom') {
+      const n = Number(arg);
+      const next = n === 1 ? 2 : n === 2 ? 3 : 1;
+      return `zoom ${next}`;
     }
     if (head === 'drill') {
       const n = Number(arg);

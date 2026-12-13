@@ -1,11 +1,11 @@
 import { useEffect, useReducer, useRef } from 'react';
 import { normalizeKey } from './keyboard';
 import { createInitialState, reducer } from './state/reduce';
-import { waitingAgents } from './state/view';
+import { needsDecision } from './state/view';
 import { CommandBar, DrillBar, Overlays, Statusline, WhichKey } from './components/Chrome';
 import { Composer } from './components/Composer';
 import { Drawer } from './components/Drawer';
-import { Roster } from './components/Roster';
+import { Fleet } from './components/Fleet';
 import { Stream } from './components/Stream';
 import { hold } from './components/bits';
 
@@ -87,16 +87,16 @@ export function App() {
     document.title = agent ? `AGENTMUX · ${state.mode} · ${agent.name}` : 'AGENTMUX';
   }, [state.mode, state.activeAgentId, state.agents]);
 
-  const waiting = waitingAgents(state).length;
+  const waiting = state.agents.filter((agent) => needsDecision(state, agent)).length;
   return (
     <div className="app" data-mode={state.mode} data-pace={state.pace} role="application" aria-label="AGENTMUX">
       <header className="topbar">
         <div className="brand">
           <span className="brand-mark">AGENTMUX</span>
-          <span className="brand-sub">modal practice for agent orchestration</span>
+          <span className="brand-sub">fleet orchestration</span>
         </div>
         <div className="top-actions">
-          <span className="dim">{waiting} waiting</span>
+          <span className="dim">{waiting} decisions</span>
           <button
             type="button"
             className={state.practice === 'FREEPLAY' ? 'practice-btn on' : 'practice-btn'}
@@ -126,7 +126,7 @@ export function App() {
       </header>
       <DrillBar state={state} />
       <div className={state.drawerOpen ? 'workspace drawer-open' : 'workspace'}>
-        <Roster state={state} dispatch={dispatch} />
+        <Fleet state={state} dispatch={dispatch} />
         <main className="pane pane-stream">
           <Stream state={state} dispatch={dispatch} />
           <Composer state={state} />
