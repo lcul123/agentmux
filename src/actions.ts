@@ -53,6 +53,7 @@ export const ACTION_IDS = [
   'select.yank',
   'select.fork',
   'command.open',
+  'fleet.refresh',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];

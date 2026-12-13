@@ -64,6 +64,22 @@ describe('orchestration state', () => {
     expect(parseCommand('pace chaos')).toEqual({ type: 'pace', pace: 'CHAOS' });
   });
 
+  it('asks for a key when live mode is not configured and can return to the sim', () => {
+    let state = reducer(createInitialState(0), { type: 'HEALTH', configured: false, defaultRepo: null });
+    state = handleKey(state, ':', 1);
+    state = typeInto(state, 'mode live', 2);
+    state = handleKey(state, '<CR>', 20);
+    expect(state.fleetSource).toBe('LIVE');
+    expect(state.setupGuide).toBe(true);
+    expect(state.pendingLive?.requests[0]?.path).toBe('/api/live/fleet');
+    state = reducer(state, { type: 'LIVE_DONE', id: state.pendingLive?.id ?? '', ok: true, message: 'refresh fleet ok', now: 30 });
+    state = handleKey(state, ':', 40);
+    state = typeInto(state, 'mode sim', 41);
+    state = handleKey(state, '<CR>', 60);
+    expect(state.fleetSource).toBe('SIM');
+    expect(state.agents.some((agent) => agent.id === 'payments-v2')).toBe(true);
+  });
+
   it('cycles the drawer from a resolved z chord', () => {
     let state = createInitialState(0);
     expect(state.drawerTab).toBe('pulse');

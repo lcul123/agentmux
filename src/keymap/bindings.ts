@@ -85,6 +85,7 @@ export const BINDINGS: Binding[] = [
   bind(['v'], 'select.enter', 'select signals', [...N], 'Modes'),
   bind(['V'], 'select.line', 'select signals linewise', [...N], 'Modes'),
   bind([':'], 'command.open', 'command line', [...N], 'Modes'),
+  bind(['R'], 'fleet.refresh', 'refresh live fleet', [...N], 'Meta'),
   bind(['?'], 'help.toggle', 'cheatsheet', [...N], 'Meta'),
   bind(['g', 'y'], 'summary.copy', 'copy session summary', [...N], 'Meta'),
 

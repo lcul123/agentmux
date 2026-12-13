@@ -80,6 +80,12 @@ export interface AgentNode {
   attentionSince: number | null;
   epoch: number;
   born: number;
+  origin?: 'sim' | 'agent' | 'project' | 'bridge';
+  externalId?: string;
+  latestRunId?: string | null;
+  dashboardUrl?: string;
+  repoUrl?: string;
+  apiStatus?: string;
 }
 
 export interface SpawnSpec {
@@ -301,6 +307,41 @@ export interface AppState {
   now: number;
   decisionLatencies: number[];
   copyRequest: string | null;
+  fleetSource: 'SIM' | 'LIVE';
+  liveConfigured: boolean | null;
+  defaultRepo: string | null;
+  setupGuide: boolean;
+  pendingLive: LiveOp | null;
+  simSnapshot: SimSnapshot | null;
+}
+
+export interface LiveRequest {
+  method: 'GET' | 'POST';
+  path: string;
+  body?: unknown;
+}
+
+export interface LiveOp {
+  id: string;
+  label: string;
+  requests: LiveRequest[];
+  refreshAfter: boolean;
+}
+
+export interface SimSnapshot {
+  agents: AgentNode[];
+  turns: Turn[];
+  pulse: PulseEvent[];
+  scheduled: ScheduledEvent[];
+  activeAgentId: string;
+  focusTurnId: string | null;
+  zoom: Zoom;
+  pace: Pace;
+  practice: 'FREEPLAY' | 'DRILL';
+  drillId: number | null;
+  drillCelebrated: boolean;
+  drillOverlay: boolean;
+  registers: RegisterItem[];
 }
 
 export interface WorldSeed {
@@ -329,4 +370,7 @@ export type AppEvent =
   | { type: 'CONSUME_COPY'; ok: boolean }
   | { type: 'PACE_CYCLE'; now: number }
   | { type: 'COMMAND'; line: string; now: number }
-  | { type: 'DRAWER'; tab: DrawerTab | null; now: number };
+  | { type: 'DRAWER'; tab: DrawerTab | null; now: number }
+  | { type: 'HEALTH'; configured: boolean; defaultRepo: string | null }
+  | { type: 'APPLY_FLEET'; agents: AgentNode[]; turns: Turn[]; pulse: PulseEvent[]; now: number; message?: string }
+  | { type: 'LIVE_DONE'; id: string; ok: boolean; message: string; now: number };

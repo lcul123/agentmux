@@ -439,6 +439,13 @@ button { background: transparent; border: 0; padding: 0; }
   padding: 28px 20px;
   z-index: 20;
 }
+.setup {
+  margin: 8px;
+  border: 1px solid #6a5624;
+  background: var(--yellow-dim);
+  padding: 10px 12px;
+}
+.setup pre { margin: 8px 0; color: var(--yellow); }
 .sheet {
   width: min(980px, 100%);
   max-height: calc(100vh - 56px);

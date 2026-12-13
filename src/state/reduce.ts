@@ -4,6 +4,7 @@ import { BINDINGS } from '../keymap/bindings';
 import { feedKey, resolveAmbiguous } from '../keymap/engine';
 import { advance } from '../sim/advance';
 import { decisionReply, directiveReply } from '../sim/respond';
+import { planArchive, planBroadcast, planCancel, planCreate, planDecision, planSend } from '../live/plan';
 import { quoteTurn } from '../sim/text';
 import { buildDrill, buildFreeplay } from '../sim/world';
 import { nextAutonomy, nextPriority } from '../status';
@@ -19,6 +20,8 @@ import type {
   UndoEntry,
   WorldSeed,
   Zoom,
+  LiveOp,
+  SimSnapshot,
 } from '../types';
 import { completeCommand, parseCommand } from './command';
 import {
@@ -73,7 +76,7 @@ class Edit {
 }
 
 function install(
-  prev: Pick<AppState, 'notes' | 'commandHistory'>,
+  prev: Pick<AppState, 'notes' | 'commandHistory' | 'liveConfigured' | 'defaultRepo'>,
   seed: WorldSeed,
   practice: AppState['practice'],
   drillId: number | null,
@@ -130,12 +133,18 @@ function install(
     now,
     decisionLatencies: [],
     copyRequest: null,
+    fleetSource: 'SIM',
+    liveConfigured: prev.liveConfigured,
+    defaultRepo: prev.defaultRepo,
+    setupGuide: false,
+    pendingLive: null,
+    simSnapshot: null,
   };
 }
 
 export function createInitialState(now: number): AppState {
   return install(
-    { notes: '', commandHistory: [] },
+    { notes: '', commandHistory: [], liveConfigured: null, defaultRepo: null },
     buildFreeplay(now),
     'FREEPLAY',
     null,
@@ -170,6 +179,85 @@ function clearChord(state: AppState, showcmd = ''): AppState {
 
 function log(edit: Edit, entry: Omit<AppState['actionLog'][number], 'at'>): void {
   edit.set({ actionLog: [...edit.state.actionLog, { ...entry, at: edit.now }] });
+}
+
+function queueLive(edit: Edit, planned: { label: string; requests: LiveOp['requests']; refreshAfter: boolean } | { error: string }): void {
+  if ('error' in planned) {
+    edit.set({ mode: 'NORMAL', compose: emptyCompose(), statusMessage: planned.error });
+    return;
+  }
+  if (edit.state.pendingLive) {
+    edit.set({ mode: 'NORMAL', compose: emptyCompose(), statusMessage: 'live request already in flight' });
+    return;
+  }
+  edit.set({
+    mode: 'NORMAL',
+    compose: emptyCompose(),
+    pendingLive: { id: edit.take(), label: planned.label, requests: planned.requests, refreshAfter: planned.refreshAfter },
+    statusMessage: `${planned.label}…`,
+  });
+}
+
+function rememberSim(edit: Edit): void {
+  if (edit.state.simSnapshot || edit.state.fleetSource === 'LIVE') return;
+  const snap: SimSnapshot = {
+    agents: edit.state.agents,
+    turns: edit.state.turns,
+    pulse: edit.state.pulse,
+    scheduled: edit.state.scheduled,
+    activeAgentId: edit.state.activeAgentId,
+    focusTurnId: edit.state.focusTurnId,
+    zoom: edit.state.zoom,
+    pace: edit.state.pace,
+    practice: edit.state.practice,
+    drillId: edit.state.drillId,
+    drillCelebrated: edit.state.drillCelebrated,
+    drillOverlay: edit.state.drillOverlay,
+    registers: edit.state.registers,
+  };
+  edit.set({ simSnapshot: snap });
+}
+
+function enterLive(edit: Edit): void {
+  rememberSim(edit);
+  const needsKey = edit.state.liveConfigured === false;
+  edit.set({
+    fleetSource: 'LIVE',
+    practice: 'FREEPLAY',
+    drillId: null,
+    drillOverlay: false,
+    drillCelebrated: false,
+    setupGuide: needsKey,
+  });
+  queueLive(edit, { label: 'refresh fleet', requests: [{ method: 'GET', path: '/api/live/fleet' }], refreshAfter: false });
+  if (needsKey) edit.msg('live mode needs CURSOR_API_KEY — bridge events still sync');
+}
+
+function exitLive(edit: Edit): void {
+  const snap = edit.state.simSnapshot;
+  if (!snap) {
+    edit.set({ fleetSource: 'SIM', setupGuide: false, pendingLive: null, statusMessage: 'sim' });
+    return;
+  }
+  edit.set({
+    fleetSource: 'SIM',
+    setupGuide: false,
+    pendingLive: null,
+    agents: snap.agents,
+    turns: snap.turns,
+    pulse: snap.pulse,
+    scheduled: snap.scheduled,
+    activeAgentId: snap.activeAgentId,
+    focusTurnId: snap.focusTurnId,
+    zoom: snap.zoom,
+    pace: snap.pace,
+    practice: snap.practice,
+    drillId: snap.drillId,
+    drillCelebrated: snap.drillCelebrated,
+    drillOverlay: snap.drillOverlay,
+    registers: snap.registers,
+    statusMessage: 'sim',
+  });
 }
 
 function pushTurn(edit: Edit, agentId: string, draft: Omit<Turn, 'id' | 'agentId' | 'at'>): string {
@@ -327,6 +415,10 @@ function recommendedOption(turn: Turn): DecisionOption | undefined {
 function resolveDecision(edit: Edit, turn: Turn, choice: { key: string; title: string; custom?: boolean }, asRepeat = false): void {
   const agent = agentById(edit.state, turn.agentId);
   if (!agent || !turn.decision || turn.decision.resolved) return;
+  if (edit.state.fleetSource === 'LIVE') {
+    queueLive(edit, planDecision(agent, choice.key, choice.title));
+    return;
+  }
   const undo = blankUndo(edit, [agent], `decide ${agent.name}`);
   undo.decisionTurnId = turn.id;
   edit.set({
@@ -409,6 +501,11 @@ function sendDirective(
 ): void {
   const agent = active(edit);
   if (!agent) return;
+  if (edit.state.fleetSource === 'LIVE') {
+    if (tag === 'DIRECTION') queueLive(edit, planDecision(agent, 'custom', text.trim() || 'custom direction'));
+    else queueLive(edit, planSend(agent, tag === 'STEER' ? 'steer' : 'direct', [text.trim(), quote?.trim()].filter(Boolean).join('\n\n')));
+    return;
+  }
   const payload = [text.trim(), quote?.trim()].filter((part) => part && part.length > 0).join('\n\n');
   if (tag === 'CONSTRAINT') {
     const line = text.trim();
@@ -476,6 +573,17 @@ function sendDirective(
 
 function broadcast(edit: Edit, text: string, target: 'all' | 'subtree'): void {
   const trimmed = text.trim();
+  if (edit.state.fleetSource === 'LIVE') {
+    const root = target === 'all' ? null : missionRoot(edit.state, edit.state.activeAgentId);
+    const ids = target === 'all'
+      ? edit.state.agents.filter((agent) => !agent.parentId && !agent.archived).map((agent) => agent.id)
+      : root
+        ? subtreeIds(edit.state, root.id)
+        : [];
+    const nodes = ids.map((id) => agentById(edit.state, id)).filter((agent): agent is NonNullable<typeof agent> => Boolean(agent));
+    queueLive(edit, planBroadcast(nodes, trimmed));
+    return;
+  }
   if (!trimmed) {
     edit.msg('empty broadcast');
     return;
@@ -544,6 +652,10 @@ function cycleAutonomy(edit: Edit): void {
 function togglePause(edit: Edit, id: string, asRepeat = false): void {
   const agent = agentById(edit.state, id);
   if (!agent) return;
+  if (edit.state.fleetSource === 'LIVE') {
+    queueLive(edit, planCancel(agent));
+    return;
+  }
   const paused = !agent.paused;
   const undo = blankUndo(edit, [agent], `${paused ? 'pause' : 'resume'} ${agent.name}`);
   patchAgent(edit, id, { paused, attentionSince: paused ? null : agent.attentionSince });
@@ -719,6 +831,10 @@ function spawnMission(edit: Edit, raw: string): void {
 function archiveAgent(edit: Edit): void {
   const agent = active(edit);
   if (!agent) return;
+  if (edit.state.fleetSource === 'LIVE') {
+    queueLive(edit, planArchive(agent));
+    return;
+  }
   const ids = subtreeIds(edit.state, agent.id);
   const nodes = ids.map((id) => agentById(edit.state, id)).filter((item): item is AgentNode => Boolean(item));
   const undo = blankUndo(edit, nodes, `archive ${agent.name}`);
@@ -873,6 +989,18 @@ function runCommand(edit: Edit, raw: string): void {
     case 'mission':
       spawnMission(edit, parsed.name);
       return;
+    case 'spawn':
+      if (edit.state.fleetSource === 'LIVE') queueLive(edit, planCreate(parsed.prompt, edit.state.defaultRepo));
+      else spawnMission(edit, parsed.prompt);
+      return;
+    case 'mode':
+      if (parsed.source === 'live') enterLive(edit);
+      else exitLive(edit);
+      return;
+    case 'refresh':
+      if (edit.state.fleetSource !== 'LIVE') edit.msg('refresh is a live-mode command · :mode live');
+      else if (!edit.state.pendingLive) queueLive(edit, { label: 'refresh fleet', requests: [{ method: 'GET', path: '/api/live/fleet' }], refreshAfter: false });
+      return;
     case 'broadcast':
       broadcast(edit, parsed.text, 'all');
       return;
@@ -889,6 +1017,7 @@ function runCommand(edit: Edit, raw: string): void {
       setZoom(edit, parsed.level);
       return;
     case 'drill':
+      if (edit.state.fleetSource === 'LIVE') exitLive(edit);
       if (parsed.id == null) {
         edit.set({ drillPickerOpen: true });
         edit.msg('drill 1-5');
@@ -897,9 +1026,11 @@ function runCommand(edit: Edit, raw: string): void {
       startDrill(edit, parsed.id);
       return;
     case 'freeplay':
+      if (edit.state.fleetSource === 'LIVE') exitLive(edit);
       edit.state = install(edit.state, buildFreeplay(edit.now), 'FREEPLAY', null, edit.now, 'freeplay');
       return;
     case 'reset':
+      if (edit.state.fleetSource === 'LIVE') exitLive(edit);
       if (edit.state.practice === 'DRILL' && edit.state.drillId) startDrill(edit, edit.state.drillId);
       else edit.state = install(edit.state, buildFreeplay(edit.now), 'FREEPLAY', null, edit.now, 'reset');
       return;
@@ -1100,8 +1231,17 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
       forkChild(edit, turn ? [turn] : []);
       return;
     case 'fork.mission':
+      if (edit.state.fleetSource === 'LIVE') {
+        edit.set({ mode: 'COMMAND', command: 'spawn ', commandCursor: 6, commandHistoryIndex: null });
+        edit.msg(':spawn');
+        return;
+      }
       edit.set({ mode: 'COMMAND', command: 'mission ', commandCursor: 8, commandHistoryIndex: null });
       edit.msg(':mission');
+      return;
+    case 'fleet.refresh':
+      if (edit.state.fleetSource !== 'LIVE') edit.msg('refresh is a live-mode command · :mode live');
+      else if (!edit.state.pendingLive) queueLive(edit, { label: 'refresh fleet', requests: [{ method: 'GET', path: '/api/live/fleet' }], refreshAfter: false });
       return;
     case 'broadcast.all':
       openCompose(edit, { tag: 'BROADCAST', broadcastTarget: 'all' });
@@ -1296,7 +1436,7 @@ function handleSearchKey(edit: Edit, key: string): void {
 }
 
 function escapeTo(state: AppState): AppState {
-  const cleared = { pendingKeys: [] as string[], pendingResolvable: false, resolvableLabel: null, whichKey: null, showcmd: '', notesFocused: false, notesArmed: false };
+  const cleared = { pendingKeys: [] as string[], pendingResolvable: false, resolvableLabel: null, whichKey: null, showcmd: '', notesFocused: false, notesArmed: false, setupGuide: false };
   if (state.mode === 'COMPOSE') return { ...state, ...cleared, mode: 'NORMAL', compose: emptyCompose(), statusMessage: 'compose canceled' };
   if (state.mode === 'COMMAND') return { ...state, ...cleared, mode: 'NORMAL', command: '', commandCursor: 0, statusMessage: '' };
   if (state.mode === 'SEARCH') return { ...state, ...cleared, mode: 'NORMAL', search: '', streamFilter: '', statusMessage: 'search cleared' };
@@ -1438,6 +1578,28 @@ export function reducer(state: AppState, event: AppEvent): AppState {
         drawerOpen: !(state.drawerOpen && state.drawerTab === event.tab),
         drawerTab: event.tab,
       };
+    case 'HEALTH':
+      return { ...state, liveConfigured: event.configured, defaultRepo: event.defaultRepo };
+    case 'APPLY_FLEET': {
+      const still = event.agents.some((agent) => agent.id === state.activeAgentId);
+      const activeAgentId = still ? state.activeAgentId : event.agents[0]?.id ?? state.activeAgentId;
+      const focusTurnId = event.turns.find((turn) => turn.agentId === activeAgentId && turn.level <= state.zoom)?.id ?? null;
+      return {
+        ...state,
+        now: event.now,
+        fleetSource: 'LIVE',
+        agents: event.agents,
+        turns: event.turns,
+        pulse: event.pulse,
+        pulseIndex: Math.max(0, event.pulse.length - 1),
+        activeAgentId,
+        focusTurnId,
+        statusMessage: event.message ?? state.statusMessage,
+      };
+    }
+    case 'LIVE_DONE':
+      if (state.pendingLive?.id !== event.id) return state;
+      return { ...state, now: event.now, pendingLive: null, statusMessage: event.message };
     default: {
       const _never: never = event;
       return _never;

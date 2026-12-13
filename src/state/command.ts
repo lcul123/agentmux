@@ -2,6 +2,9 @@ import type { Pace, Zoom } from '../types';
 
 export type ParsedCommand =
   | { type: 'mission'; name: string }
+  | { type: 'spawn'; prompt: string }
+  | { type: 'mode'; source: 'live' | 'sim' }
+  | { type: 'refresh' }
   | { type: 'broadcast'; text: string }
   | { type: 'pause' }
   | { type: 'pace'; pace: Pace }
@@ -33,6 +36,14 @@ export function parseCommand(raw: string): ParsedCommand {
     case 'mission':
       if (!rest) return { type: 'error', message: 'usage: :mission <name>' };
       return { type: 'mission', name: rest };
+    case 'spawn':
+      if (!rest) return { type: 'error', message: 'usage: :spawn <prompt>' };
+      return { type: 'spawn', prompt: rest };
+    case 'mode':
+      if (rest === 'live' || rest === 'sim') return { type: 'mode', source: rest };
+      return { type: 'error', message: 'usage: :mode live|sim' };
+    case 'refresh':
+      return { type: 'refresh' };
     case 'broadcast':
       if (!rest) return { type: 'error', message: 'usage: :broadcast <msg>' };
       return { type: 'broadcast', text: rest };
@@ -69,7 +80,7 @@ export function parseCommand(raw: string): ParsedCommand {
   }
 }
 
-const ROOTS = ['mission', 'broadcast', 'pause', 'pace', 'zoom', 'drill', 'freeplay', 'reset', 'help', 'notes', 'summary'];
+const ROOTS = ['mission', 'spawn', 'mode', 'refresh', 'broadcast', 'pause', 'pace', 'zoom', 'drill', 'freeplay', 'reset', 'help', 'notes', 'summary'];
 const PACES = ['slow', 'normal', 'chaos', 'pause'];
 
 export function completeCommand(command: string): string {

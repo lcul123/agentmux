@@ -1,6 +1,7 @@
 import { useEffect, useReducer, useRef } from 'react';
 import { normalizeKey } from './keyboard';
 import { createInitialState, reducer } from './state/reduce';
+import type { AgentNode, PulseEvent, Turn } from './types';
 import { needsDecision } from './state/view';
 import { CommandBar, DrillBar, Overlays, Statusline, WhichKey } from './components/Chrome';
 import { Composer } from './components/Composer';
@@ -87,6 +88,80 @@ export function App() {
     document.title = agent ? `AGENTMUX · ${state.mode} · ${agent.name}` : 'AGENTMUX';
   }, [state.mode, state.activeAgentId, state.agents]);
 
+  useEffect(() => {
+    void fetch('/api/live/health')
+      .then(async (res) => {
+        const health = (await res.json()) as { configured?: boolean; defaultRepo?: string | null };
+        dispatch({ type: 'HEALTH', configured: Boolean(health.configured), defaultRepo: health.defaultRepo ?? null });
+        if (health.configured) dispatch({ type: 'COMMAND', line: 'mode live', now: Date.now() });
+      })
+      .catch(() => dispatch({ type: 'HEALTH', configured: false, defaultRepo: null }));
+  }, []);
+
+  const liveId = state.pendingLive?.id ?? null;
+  useEffect(() => {
+    const op = stateRef.current.pendingLive;
+    if (!op || op.id !== liveId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        let fleet: { agents?: AgentNode[]; turns?: Turn[]; pulse?: PulseEvent[]; cursorError?: string | null } | null = null;
+        for (const request of op.requests) {
+          const response = await fetch(request.path, {
+            method: request.method,
+            headers: request.body ? { 'Content-Type': 'application/json' } : undefined,
+            body: request.body ? JSON.stringify(request.body) : undefined,
+          });
+          const data = (await response.json().catch(() => ({}))) as {
+            error?: { code?: string; message?: string };
+            agents?: AgentNode[];
+            turns?: Turn[];
+            pulse?: PulseEvent[];
+            cursorError?: string | null;
+          };
+          if (!response.ok) {
+            const code = data.error?.code ? `${data.error.code} ` : '';
+            throw new Error(`live ${response.status} ${code}${data.error?.message ?? ''}`.trim());
+          }
+          if (request.path === '/api/live/fleet') fleet = data;
+        }
+        if (op.refreshAfter) {
+          const response = await fetch('/api/live/fleet');
+          const data = (await response.json().catch(() => ({}))) as typeof fleet & { error?: { message?: string } };
+          if (!response.ok) throw new Error(`live ${response.status} ${data?.error?.message ?? ''}`.trim());
+          fleet = data;
+        }
+        if (cancelled) return;
+        dispatch({ type: 'LIVE_DONE', id: op.id, ok: true, message: `${op.label} ok`, now: Date.now() });
+        if (fleet?.agents && fleet.turns && fleet.pulse) {
+          const note = fleet.cursorError ? `${op.label} ok · ${fleet.cursorError}` : `${op.label} ok`;
+          dispatch({ type: 'APPLY_FLEET', agents: fleet.agents, turns: fleet.turns, pulse: fleet.pulse, now: Date.now(), message: note });
+        }
+      } catch (error) {
+        if (!cancelled) {
+          dispatch({
+            type: 'LIVE_DONE',
+            id: op.id,
+            ok: false,
+            message: error instanceof Error ? error.message : 'live request failed',
+            now: Date.now(),
+          });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [liveId]);
+
+  useEffect(() => {
+    if (state.fleetSource !== 'LIVE' || state.pendingLive) return;
+    const running = state.agents.some((agent) => agent.phase === 'EXECUTING' || agent.phase === 'DELEGATING');
+    if (!running) return;
+    const id = window.setInterval(() => dispatch({ type: 'COMMAND', line: 'refresh', now: Date.now() }), 5000);
+    return () => window.clearInterval(id);
+  }, [state.fleetSource, state.pendingLive, state.agents]);
+
   const waiting = state.agents.filter((agent) => needsDecision(state, agent)).length;
   return (
     <div className="app" data-mode={state.mode} data-pace={state.pace} role="application" aria-label="AGENTMUX">
@@ -128,6 +203,14 @@ export function App() {
       <div className={state.drawerOpen ? 'workspace drawer-open' : 'workspace'}>
         <Fleet state={state} dispatch={dispatch} />
         <main className="pane pane-stream">
+          {state.setupGuide ? (
+            <div className="setup" data-testid="setup-guide">
+              <div className="drill-kicker">LIVE MODE</div>
+              <p>Cloud Agents need a server-side key. The browser never sees it.</p>
+              <pre>{`CURSOR_API_KEY=...\nAGENTMUX_DEFAULT_REPO=https://github.com/lcul123/...`}</pre>
+              <p>Create the key in Cursor / Grok Dashboard → API Keys, put it in .env.local, and restart npm run dev. Esc hides this note. Bridge events still show up in the fleet.</p>
+            </div>
+          ) : null}
           <Stream state={state} dispatch={dispatch} />
           <Composer state={state} />
         </main>

@@ -33,6 +33,15 @@ export function Statusline({ state, dispatch }: { state: AppState; dispatch: Dis
       </span>
       <button
         type="button"
+        className={state.fleetSource === 'LIVE' ? 'practice-btn on' : 'practice-btn'}
+        data-testid="fleet-source"
+        onMouseDown={hold}
+        onClick={() => dispatch({ type: 'COMMAND', line: state.fleetSource === 'LIVE' ? 'mode sim' : 'mode live', now: Date.now() })}
+      >
+        {state.fleetSource}
+      </button>
+      <button
+        type="button"
         className="pace-btn"
         data-testid="pace"
         onMouseDown={hold}
