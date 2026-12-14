@@ -1,7 +1,8 @@
 import { useEffect, useReducer, useRef } from 'react';
 import { normalizeKey } from './keyboard';
 import { createInitialState, reducer } from './state/reduce';
-import type { AgentNode, PulseEvent, Turn } from './types';
+import { mapLiveError } from './live/target';
+import type { AgentNode, KnownRepo, PulseEvent, Turn } from './types';
 import { needsDecision } from './state/view';
 import { CommandBar, DrillBar, Overlays, Statusline, WhichKey } from './components/Chrome';
 import { Composer } from './components/Composer';
@@ -107,6 +108,12 @@ export function App() {
       try {
         let fleet: { agents?: AgentNode[]; turns?: Turn[]; pulse?: PulseEvent[]; cursorError?: string | null } | null = null;
         let launched: { replaceId: string; id: string; name?: string; status?: string; latestRunId?: string | null; url?: string } | undefined;
+        let repositories: KnownRepo[] | undefined;
+        let replaceGranted = false;
+        let repoSetup: string | null = null;
+        let created: KnownRepo | null = null;
+        let hint = '';
+        let launchAfter: string | null = null;
         for (const request of op.requests) {
           const response = await fetch(request.path, {
             method: request.method,
@@ -120,15 +127,26 @@ export function App() {
             pulse?: PulseEvent[];
             cursorError?: string | null;
             agent?: { id?: string; name?: string; status?: string; latestRunId?: string | null; url?: string };
+            repositories?: KnownRepo[];
+            setup?: boolean;
+            message?: string;
+            created?: KnownRepo;
+            hint?: string;
+            launch?: string | null;
           };
-          if (!response.ok) {
-            const code = data.error?.code ? `${data.error.code} ` : '';
-            throw new Error(`live ${response.status} ${code}${data.error?.message ?? ''}`.trim());
-          }
+          if (!response.ok) throw new Error(mapLiveError(response.status, data.error?.message, data.error?.code));
           if (request.path === '/api/live/fleet') fleet = data;
           if (request.path === '/api/live/agents' && data.agent?.id && op.replaceAgentId) {
             launched = { replaceId: op.replaceAgentId, id: data.agent.id, name: data.agent.name, status: data.agent.status, latestRunId: data.agent.latestRunId, url: data.agent.url };
           }
+          if (Array.isArray(data.repositories)) {
+            repositories = data.repositories;
+            replaceGranted = request.path === '/api/live/repos/refresh';
+          }
+          if (data.setup && data.message) repoSetup = data.message;
+          if (data.created) created = data.created;
+          if (data.hint) hint = data.hint;
+          if (typeof data.launch === 'string' && data.launch) launchAfter = data.launch;
         }
         if (op.refreshAfter) {
           const response = await fetch('/api/live/fleet');
@@ -137,7 +155,20 @@ export function App() {
           fleet = data;
         }
         if (cancelled) return;
-        dispatch({ type: 'LIVE_DONE', id: op.id, ok: true, message: `${op.label} ok`, now: Date.now(), launched });
+        const message = repoSetup ? 'GITHUB_TOKEN is not set · see the guide' : hint ? `${op.label} ok · ${hint}` : `${op.label} ok`;
+        dispatch({
+          type: 'LIVE_DONE',
+          id: op.id,
+          ok: true,
+          message,
+          now: Date.now(),
+          launched,
+          repositories,
+          replaceGranted,
+          repoSetup,
+          created,
+          launchAfter,
+        });
         if (fleet?.agents && fleet.turns && fleet.pulse) {
           const note = fleet.cursorError ? `${op.label} ok · ${fleet.cursorError}` : `${op.label} ok`;
           dispatch({ type: 'APPLY_FLEET', agents: fleet.agents, turns: fleet.turns, pulse: fleet.pulse, now: Date.now(), message: note });
@@ -212,8 +243,15 @@ export function App() {
             <div className="setup" data-testid="setup-guide">
               <div className="drill-kicker">LIVE MODE</div>
               <p>Cloud Agents need a server-side key. The browser never sees it.</p>
-              <pre>{`CURSOR_API_KEY=...\nAGENTMUX_DEFAULT_REPO=https://github.com/lcul123/...`}</pre>
-              <p>Create the key in Cursor / Grok Dashboard → API Keys, put it in .env.local, and restart npm run dev. Esc hides this note. Bridge events still show up in the fleet.</p>
+              <pre>{`CURSOR_API_KEY=...\n# optional fallback only\n# AGENTMUX_DEFAULT_REPO=https://github.com/you/repo\n# optional, for :repo new\n# GITHUB_TOKEN=...`}</pre>
+              <p>Create the key in Cursor / Grok Dashboard → API Keys, put it in .env.local, and restart npm run dev. Esc hides this note. Repos are chosen per launch. Bridge events still show up in the fleet.</p>
+            </div>
+          ) : null}
+          {state.repoSetup ? (
+            <div className="setup" data-testid="repo-setup">
+              <div className="drill-kicker">GITHUB TOKEN</div>
+              <p>{state.repoSetup}</p>
+              <p>Esc hides this note.</p>
             </div>
           ) : null}
           <Stream state={state} dispatch={dispatch} />

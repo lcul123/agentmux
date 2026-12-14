@@ -1,4 +1,5 @@
 import { useEffect, useRef, type Dispatch } from 'react';
+import { shortRepo } from '../live/target';
 import { ZOOM_LABEL } from '../status';
 import type { AppEvent, AppState, Turn } from '../types';
 import {
@@ -65,6 +66,13 @@ function Hud({ state }: { state: AppState }) {
       </div>
       <div className="hud-meta">
         <span>{agent.progress}%</span>
+        {agent.repoUrl ? (
+          <span className="repo-chip" data-testid="hud-repo">
+            {shortRepo(agent.repoUrl)}
+            {agent.branch ? `@${agent.branch}` : ''}
+            {agent.prUrl ? ' · pr' : ''}
+          </span>
+        ) : null}
         <span className="ticker">{agent.intent}</span>
       </div>
       <div className="guards">

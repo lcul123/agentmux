@@ -8,6 +8,7 @@ export interface LiveEnv {
   apiBase: string;
   defaultRepo: string | null;
   bridgeSecret: string | null;
+  githubToken: string | null;
 }
 
 export function readLiveEnv(source: Record<string, string | undefined>): LiveEnv {
@@ -17,6 +18,7 @@ export function readLiveEnv(source: Record<string, string | undefined>): LiveEnv
     apiBase: (source.AGENTMUX_API_BASE?.trim() || CURSOR_API_BASE).replace(/\/$/, ''),
     defaultRepo: source.AGENTMUX_DEFAULT_REPO?.trim() || null,
     bridgeSecret: source.AGENTMUX_BRIDGE_SECRET?.trim() || null,
+    githubToken: source.GITHUB_TOKEN?.trim() || null,
   };
 }
 
@@ -61,8 +63,24 @@ export async function cursorRequest(
   return { status: response.status, body: parsed, text };
 }
 
-export function createAgentPayload(prompt: string, repo: string | null | undefined, name?: string): Record<string, unknown> {
-  return cursorCreateBody(prompt, repo || undefined, name);
+export function createAgentPayload(input: {
+  prompt: string;
+  repo?: string | null;
+  branch?: string;
+  prUrl?: string;
+  workOnCurrentBranch?: boolean;
+  autoCreatePR?: boolean;
+  name?: string;
+}): Record<string, unknown> {
+  return cursorCreateBody({
+    prompt: input.prompt,
+    repo: input.repo || undefined,
+    branch: input.branch,
+    prUrl: input.prUrl,
+    workOnCurrentBranch: input.workOnCurrentBranch,
+    autoCreatePR: input.autoCreatePR,
+    name: input.name,
+  });
 }
 
 export function followUpPayload(text: string, delivery?: string): { prompt: { text: string }; delivery?: 'steer' } {

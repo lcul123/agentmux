@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { collisionIds } from '../live/target';
 import { parseCommand } from './command';
-import { completionOf } from './view';
+import { completionOf, treeRows } from './view';
 import { createInitialState, handleKey, reducer } from './reduce';
 
 function press(state: ReturnType<typeof createInitialState>, keys: string, now: number) {
@@ -104,13 +105,14 @@ describe('orchestration state', () => {
     expect(state.pendingLive?.requests[0]).toEqual({
       method: 'POST',
       path: '/api/live/agents',
-      body: { prompt: 'set up a simple browser tic tac toe game', repo: 'https://github.com/lcul123/agentmux' },
+      body: { prompt: 'set up a simple browser tic tac toe game', repo: 'https://github.com/lcul123/haul-tix', branch: 'main' },
     });
+    expect(state.pendingLive?.label).toContain('lcul123/haul-tix');
     state = reducer(state, { type: 'LIVE_DONE', id: state.pendingLive?.id ?? '', ok: false, message: 'live 400 validation_error repos url required', now: 50 });
     expect(state.statusMessage).toBe('live 400 validation_error repos url required');
     expect(state.agents.map((agent) => agent.id)).toEqual(before);
     state = command(state, 'spawn add a scoreboard');
-    expect(state.pendingLive?.label).toBe('launch cloud agent');
+    expect(state.pendingLive?.label).toContain('launch cloud agent');
     expect(state.agents.some((agent) => agent.name.includes('scoreboard'))).toBe(false);
   });
 
@@ -174,6 +176,58 @@ describe('orchestration state', () => {
     expect(state.agents.some((agent) => agent.id === 'local-mission')).toBe(false);
     expect(state.agents.find((agent) => agent.id === 'bc-tic')).toMatchObject({ origin: 'agent', externalId: 'bc-tic', latestRunId: 'run-tic', phase: 'EXECUTING' });
     expect(state.activeAgentId).toBe('bc-tic');
+  });
+
+  it('resolves an inline repo, blocks one the Cursor app cannot access, and honors none', () => {
+    let state = liveFleet();
+    state = {
+      ...state,
+      pendingLive: null,
+      knownRepos: [{ owner: 'lcul123', name: 'haul-tix', repository: 'https://github.com/lcul123/haul-tix', granted: true }],
+    };
+    state = command(state, 'mission haul-tix@feature/login +pr add rate limiting');
+    expect(state.pendingLive?.requests[0]?.body).toEqual({
+      prompt: 'add rate limiting',
+      repo: 'https://github.com/lcul123/haul-tix',
+      branch: 'feature/login',
+      autoCreatePR: true,
+    });
+    state = reducer(state, { type: 'LIVE_DONE', id: state.pendingLive?.id ?? '', ok: true, message: 'ok', now: 60 });
+    state = command(state, 'mission lcul123/agentmux fix the tic tac toe AI');
+    expect(state.pendingLive).toBeNull();
+    expect(state.statusMessage).toContain('https://github.com/settings/installations');
+    state = command(state, 'mission none build a tic tac toe game');
+    expect(state.pendingLive?.requests[0]?.body).toEqual({ prompt: 'build a tic tac toe game' });
+  });
+
+  it('groups the fleet by repo and flags a same-branch collision', () => {
+    let state = command(createInitialState(0), 'group repo');
+    expect(state.repoGroup).toBe('repo');
+    const rows = treeRows(state);
+    const labels = rows.map((row) => row.groupLabel).filter(Boolean);
+    expect(labels[0]).toContain('agentmux');
+    expect(labels.some((label) => label?.includes('haul-tix') && label.includes('main'))).toBe(true);
+    expect(labels.some((label) => label?.includes('feature/presence'))).toBe(true);
+    expect(collisionIds(state.agents)).toEqual(new Set(['payments-v2', 'stripe-replay-fuzzer']));
+    expect(rows.find((row) => row.agent.id === 'payments-v2')?.collision).toBe(true);
+  });
+
+  it('queues :repo new and shows the token guide from the server response', () => {
+    let state = command(liveFleet(), 'repo new tic-tac-toe --private --launch set up a simple browser tic tac toe game');
+    expect(state.pendingLive?.requests[0]).toEqual({
+      method: 'POST',
+      path: '/api/github/repos',
+      body: { name: 'tic-tac-toe', private: true, launch: 'set up a simple browser tic tac toe game' },
+    });
+    state = reducer(state, {
+      type: 'LIVE_DONE',
+      id: state.pendingLive?.id ?? '',
+      ok: true,
+      message: 'GITHUB_TOKEN is not set · see the guide',
+      now: 70,
+      repoSetup: 'GITHUB_TOKEN is not set. Create a classic personal access token with the repo scope.',
+    });
+    expect(state.repoSetup).toContain('GITHUB_TOKEN is not set');
   });
 
   it('cycles the drawer from a resolved z chord', () => {

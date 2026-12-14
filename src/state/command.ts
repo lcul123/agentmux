@@ -5,6 +5,9 @@ export type ParsedCommand =
   | { type: 'spawn'; prompt: string }
   | { type: 'mode'; source: 'live' | 'sim' }
   | { type: 'refresh' }
+  | { type: 'repos'; refresh: boolean }
+  | { type: 'repo-new'; name: string; isPrivate: boolean; launch?: string }
+  | { type: 'group'; group?: 'repo' | 'mission' | 'none' }
   | { type: 'broadcast'; text: string }
   | { type: 'pause' }
   | { type: 'pace'; pace: Pace }
@@ -44,6 +47,16 @@ export function parseCommand(raw: string): ParsedCommand {
       return { type: 'error', message: 'usage: :mode live|sim' };
     case 'refresh':
       return { type: 'refresh' };
+    case 'repos':
+      if (!rest || rest === 'refresh') return { type: 'repos', refresh: rest === 'refresh' };
+      return { type: 'error', message: 'usage: :repos [refresh]' };
+    case 'repo':
+      return parseRepoNew(rest);
+    case 'group': {
+      if (!rest) return { type: 'group' };
+      if (rest === 'repo' || rest === 'mission' || rest === 'none') return { type: 'group', group: rest };
+      return { type: 'error', message: 'usage: :group repo|mission|none' };
+    }
     case 'broadcast':
       if (!rest) return { type: 'error', message: 'usage: :broadcast <msg>' };
       return { type: 'broadcast', text: rest };
@@ -80,7 +93,26 @@ export function parseCommand(raw: string): ParsedCommand {
   }
 }
 
-const ROOTS = ['mission', 'spawn', 'mode', 'refresh', 'broadcast', 'pause', 'pace', 'zoom', 'drill', 'freeplay', 'reset', 'help', 'notes', 'summary'];
+function parseRepoNew(rest: string): ParsedCommand {
+  const parts = rest.split(/\s+/).filter(Boolean);
+  if (parts[0] !== 'new' || !parts[1]) return { type: 'error', message: 'usage: :repo new <name> [--private|--public] [--launch <prompt>]' };
+  const name = parts[1] ?? '';
+  let isPrivate = true;
+  let launch: string | undefined;
+  for (let i = 2; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part === '--public') isPrivate = false;
+    else if (part === '--private') isPrivate = true;
+    else if (part === '--launch') {
+      launch = parts.slice(i + 1).join(' ');
+      if (!launch) return { type: 'error', message: 'usage: :repo new <name> --launch <prompt>' };
+      break;
+    } else return { type: 'error', message: 'usage: :repo new <name> [--private|--public] [--launch <prompt>]' };
+  }
+  return { type: 'repo-new', name, isPrivate, launch };
+}
+
+const ROOTS = ['mission', 'spawn', 'mode', 'refresh', 'repos', 'repo', 'group', 'broadcast', 'pause', 'pace', 'zoom', 'drill', 'freeplay', 'reset', 'help', 'notes', 'summary'];
 const PACES = ['slow', 'normal', 'chaos', 'pause'];
 
 export function completeCommand(command: string): string {

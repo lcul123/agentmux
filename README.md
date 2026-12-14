@@ -23,10 +23,13 @@ The default world, until a `CURSOR_API_KEY` is configured, is the simulator. `:d
 
 ```bash
 CURSOR_API_KEY=your_key
-AGENTMUX_DEFAULT_REPO=https://github.com/lcul123/your-repo
+# optional fallback, not the way you pick a repo
+# AGENTMUX_DEFAULT_REPO=https://github.com/you/repo
+# optional, only for :repo new
+# GITHUB_TOKEN=github_pat_...
 ```
 
-Create the key in Cursor / Grok Dashboard → API Keys. Restart `npm run dev`. If the key is set, the app opens in `[LIVE]`. If it is not, `:mode live` shows the setup note and still loads bridged bots.
+Create the Cursor key in Cursor / Grok Dashboard → API Keys. Restart `npm run dev`. If the key is set, the app opens in `[LIVE]`. If it is not, `:mode live` shows the setup note and still loads bridged bots.
 
 The proxy uses the Cloud Agents API v1 with Basic auth (`-u KEY:`):
 
@@ -35,13 +38,30 @@ The proxy uses the Cloud Agents API v1 with Basic auth (`-u KEY:`):
 | `GET /api/live/fleet` | `GET /v1/projects`, `GET /v1/projects/{id}/agents`, `GET /v1/agents` |
 | `GET /api/live/agents/:id/runs` | `GET /v1/agents/{id}`, `GET /v1/agents/{id}/runs`, and `GET /v0/agents/{id}/conversation` when that history is available |
 | `GET /api/live/agents/:id/stream` | `GET /v1/agents/{id}/stream` (SSE). The UI polls every 5s while something is running if the stream is unavailable |
-| `POST /api/live/agents` | `POST /v1/agents` with `prompt.text` and optional `repos[].url` |
+| `GET /api/live/repos` | Cached `GET /v0/repositories`. `:repos refresh` re-pulls it, at most 5/min and 30/hr |
+| `POST /api/github/repos` | `POST https://api.github.com/user/repos` with `GITHUB_TOKEN` and `auto_init: true` |
+| `POST /api/live/agents` | `POST /v1/agents` with `prompt.text` and optional `repos[]` (`url`, `startingRef` or `prUrl`), `workOnCurrentBranch`, `autoCreatePR` |
 | `POST /api/live/agents/:id/runs` | `POST /v1/agents/{id}/runs`. `r` sends `delivery: "steer"`. A follow-up to an active agent steers; an idle agent gets a new run |
 | `POST /api/live/agents/:id/cancel` | `POST /v1/agents/{id}/runs/{runId}/cancel` |
 | `POST /api/live/agents/:id/archive` | `POST /v1/agents/{id}/archive` |
 | `POST /api/live/projects/:id/chat` | `POST /v1/projects/{id}/chats` with `conversationKey: "agentmux"` |
 
-`fm`, `:spawn <prompt>`, and `:mission <prompt>` launch an agent. With no `AGENTMUX_DEFAULT_REPO`, the create call omits `repos` — the v1 API starts a no-repo agent. A failed launch stays on the statusline as `live <status> <code> <message>` and does not add a local placeholder. If a placeholder is already focused, `i` and Enter launch it with that text as the first prompt and bind the returned agent id. `i`, `a`, `o`, `r`, `pp`, `ba`, and `bs` send real follow-ups, steers, or project chats. `x` cancels the latest run. `X` archives the agent. `z1` / `z2` / `z3` are the latest summary, run history plus conversation, and the raw API record. Failures show the HTTP status and the API `error.code` / `error.message` on the statusline.
+A launch picks a repository in this order: an inline target, a repo pinned with `Ctrl-r`, the focused agent's repo and branch, the last launch, then `AGENTMUX_DEFAULT_REPO` if you set one, then no repo. Omitting `repos` starts a no-repo agent.
+
+```
+:mission haul-tix@feature/login +pr add rate limiting
+:mission lcul123/agentmux fix the tic tac toe AI
+:mission none build a tic tac toe game
+:mission haul-tix#482 +here review the failing checkout
+```
+
+`+here` sends `workOnCurrentBranch`. `+pr` sends `autoCreatePR`. `gr` cycles the fleet grouping through mission, repo › branch, and a flat list. Two running agents on the same repo and branch with `+here` show `collision`.
+
+`:repos refresh` loads the GitHub repos the Cursor connection can reach and caches them in `.agentmux/`. If that list is loaded and the target is missing, the launch stops before the API call. A 400 that says the SCM integration cannot access the repo points at [GitHub installation settings](https://github.com/settings/installations). Setting the Cursor app to All repositories makes new repos work without another grant.
+
+`:repo new <name> [--private|--public] [--launch <prompt>]` creates the repo with a README so `main` exists. Without `GITHUB_TOKEN` it shows the setup guide. A token you can create cannot add the repo to the Cursor GitHub App: `GET /user/installations` only accepts a GitHub App user-access token, which only that app can issue, so the grant stays a manual step.
+
+`fm` opens `:spawn` with the same syntax. A failed launch stays on the statusline as `live <status> <code> <message>` and does not add a local placeholder. If a placeholder is already focused, `i` and Enter launch it with that text as the first prompt and bind the returned agent id. `i`, `a`, `o`, `r`, `pp`, `ba`, and `bs` send real follow-ups, steers, or project chats. `x` cancels the latest run. `X` archives the agent. `z1` / `z2` / `z3` are the latest summary, run history plus conversation, and the raw API record. Failures show the HTTP status and the API `error.code` / `error.message` on the statusline.
 
 ## Grok Bot Webhook Bridge
 
@@ -111,6 +131,8 @@ Zoom is vim-shaped: `z1` signal, `z2` reasoning, `z3` trace. `zr` zooms in. `zm`
 | `ma` `mp` `mP` `mh` | Cycle autonomy, pause, pause the subtree, cycle priority |
 | `Y` `pp` `pi` | Yank a signal, pipe it, or paste it into compose |
 | `ff` `fm` | Delegate a sub-agent, or open a new mission |
+| `gr` | Cycle fleet grouping: mission, repo, flat |
+| `Ctrl-r` | Repo picker. In the command line it inserts the target |
 | `ba` `bs` | Broadcast to every mission, or to this mission and its sub-agents |
 | `c` | Quote a signal and challenge it |
 | `x` `X` | Pause, or archive. In live mode, cancel the latest run, or archive the agent |
@@ -122,7 +144,7 @@ In compose, `Tab` completes `@agent`, `#mission`, and `^constraint`.
 
 ## Commands
 
-`:mission <name>` · `:broadcast <msg>` · `:pause` · `:pace slow|normal|chaos|pause` · `:zoom 1|2|3` · `:drill [1-5]` · `:freeplay` · `:reset` · `:help` · `:notes` · `:summary`
+`:mission [repo[@branch|#pr]] [+here] [+pr] <prompt>` · `:spawn` uses the same target syntax · `:group repo|mission|none` · `:repos [refresh]` · `:repo new <name> [--private|--public] [--launch <prompt>]` · `:mode live|sim` · `:refresh` · `:broadcast <msg>` · `:pause` · `:pace slow|normal|chaos|pause` · `:zoom 1|2|3` · `:drill [1-5]` · `:freeplay` · `:reset` · `:help` · `:notes` · `:summary`
 
 ## Drills
 

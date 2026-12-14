@@ -1,6 +1,9 @@
 import { cloudAgentTurns, formatCursorError, normalizeFleet } from '../src/live/normalize';
+import { parseRepositoryList, refreshGate } from '../src/live/target';
 import type { CursorAgent, CursorProject, CursorRun, BridgeEvent } from '../src/live/types';
 import type { BridgeStore } from './bridgeStore';
+import { createGithubRepo, REPO_SETUP_GUIDE } from './github';
+import { defaultRepoCacheFile, readRepoCache, rememberRefresh, writeRepoCache } from './repoCache';
 import {
   createAgentPayload,
   cursorRequest,
@@ -21,6 +24,34 @@ export interface ApiDeps {
   env: LiveEnv;
   bridge: BridgeStore;
   fetchImpl?: typeof fetch;
+  repoCacheFile?: string;
+  now?: number;
+}
+
+const detailMemo = new Map<string, { at: number; fields: Partial<CursorAgent> }>();
+
+async function fillRepoDetails(env: LiveEnv, agents: CursorAgent[], fetchImpl: typeof fetch, now: number): Promise<void> {
+  const need = agents.filter((agent) => agent.id && !agent.repos?.some((repo) => repo.url)).slice(0, 6);
+  await Promise.all(
+    need.map(async (agent) => {
+      const cached = detailMemo.get(agent.id);
+      if (cached && now - cached.at < 60_000) {
+        Object.assign(agent, cached.fields);
+        return;
+      }
+      const result = await cursorRequest(env, `/v1/agents/${encodeURIComponent(agent.id)}`, {}, fetchImpl);
+      if (result.status >= 400 || !result.body || typeof result.body !== 'object') return;
+      const full = result.body as CursorAgent;
+      const fields: Partial<CursorAgent> = {
+        repos: full.repos,
+        workOnCurrentBranch: full.workOnCurrentBranch,
+        autoCreatePR: full.autoCreatePR,
+        git: full.git,
+      };
+      detailMemo.set(agent.id, { at: now, fields });
+      Object.assign(agent, fields);
+    }),
+  );
 }
 
 async function listItems<T>(env: LiveEnv, path: string, fetchImpl: typeof fetch, extra?: Record<string, string>): Promise<{ items: T[]; error?: string }> {
@@ -52,8 +83,43 @@ export async function handleApi(method: string, pathname: string, body: unknown,
         apiBase: env.apiBase,
         defaultRepo: env.defaultRepo,
         bridgeEnabled: true,
+        githubConfigured: Boolean(env.githubToken),
       },
     };
+  }
+
+  if (method === 'GET' && path === '/api/live/repos') {
+    const cache = readRepoCache(deps.repoCacheFile ?? defaultRepoCacheFile());
+    return { status: 200, body: { repositories: cache.repositories, fetchedAt: cache.fetchedAt, githubConfigured: Boolean(env.githubToken) } };
+  }
+
+  if (method === 'POST' && path === '/api/live/repos/refresh') {
+    const file = deps.repoCacheFile ?? defaultRepoCacheFile();
+    const cache = readRepoCache(file);
+    const now = deps.now ?? Date.now();
+    const gate = refreshGate(cache.stamps, now);
+    if (!gate.ok) {
+      return { status: 429, body: { error: { code: 'rate_limited', message: gate.message }, repositories: cache.repositories } };
+    }
+    const result = await cursorRequest(env, '/v0/repositories', {}, fetchImpl);
+    if (result.status >= 400) return { status: result.status, body: result.body };
+    const repositories = parseRepositoryList(result.body);
+    writeRepoCache(file, rememberRefresh(cache, repositories, now));
+    return { status: 200, body: { repositories, fetchedAt: now, githubConfigured: Boolean(env.githubToken) } };
+  }
+
+  if (method === 'POST' && path === '/api/github/repos') {
+    if (!env.githubToken) return { status: 200, body: { setup: true, message: REPO_SETUP_GUIDE } };
+    const input = asRecord(body);
+    const name = stringField(input, 'name');
+    if (!name) return { status: 400, body: { error: { code: 'validation_error', message: 'name is required' } } };
+    const created = await createGithubRepo(env.githubToken, name, input.private !== false, fetchImpl);
+    if (!created.ok) return { status: created.status, body: { error: { code: 'github_error', message: created.message } } };
+    const file = deps.repoCacheFile ?? defaultRepoCacheFile();
+    const cache = readRepoCache(file);
+    const repositories = [...cache.repositories.filter((repo) => repo.repository !== created.created.repo.repository), created.created.repo];
+    writeRepoCache(file, { ...cache, repositories });
+    return { status: 201, body: { created: created.created.repo, hint: created.created.hint, launch: stringField(input, 'launch') ?? null } };
   }
 
   if (env.bridgeSecret && bridgeNeedsSecret(method, path) && authHeader !== `Bearer ${env.bridgeSecret}`) {
@@ -116,8 +182,11 @@ export async function handleApi(method: string, pathname: string, body: unknown,
       const agentList = await listItems<CursorAgent>(env, '/v1/agents', fetchImpl, { includeArchived: 'false' });
       if (agentList.error && !cursorError) cursorError = agentList.error;
       agents = agentList.items;
+      const now = deps.now ?? Date.now();
+      await fillRepoDetails(env, agents, fetchImpl, now);
+      for (const group of projectAgents) await fillRepoDetails(env, group.agents, fetchImpl, now);
     }
-    const fleet = normalizeFleet({ projects, projectAgents, agents, bots: deps.bridge.list(), now: Date.now() });
+    const fleet = normalizeFleet({ projects, projectAgents, agents, bots: deps.bridge.list(), now: deps.now ?? Date.now() });
     return { status: 200, body: { ...fleet, cursorError: cursorError ?? null, configured: Boolean(env.apiKey) } };
   }
 
@@ -173,8 +242,23 @@ export async function handleApi(method: string, pathname: string, body: unknown,
     const input = asRecord(body);
     const prompt = stringField(input, 'prompt');
     if (!prompt) return { status: 400, body: { error: { code: 'validation_error', message: 'prompt is required' } } };
-    const repo = stringField(input, 'repo') || env.defaultRepo;
-    const result = await cursorRequest(env, '/v1/agents', { method: 'POST', body: createAgentPayload(prompt, repo, stringField(input, 'name')) }, fetchImpl);
+    const result = await cursorRequest(
+      env,
+      '/v1/agents',
+      {
+        method: 'POST',
+        body: createAgentPayload({
+          prompt,
+          repo: stringField(input, 'repo') || null,
+          branch: stringField(input, 'branch'),
+          prUrl: stringField(input, 'prUrl'),
+          workOnCurrentBranch: input.workOnCurrentBranch === true,
+          autoCreatePR: input.autoCreatePR === true,
+          name: stringField(input, 'name'),
+        }),
+      },
+      fetchImpl,
+    );
     return { status: result.status, body: result.body };
   }
 

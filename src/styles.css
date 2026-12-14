@@ -153,6 +153,18 @@ button { background: transparent; border: 0; padding: 0; }
 .node-top, .hud-top, .hud-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .node-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-name.attn { color: var(--yellow); }
+.group-label {
+  padding: 6px 10px 2px;
+  color: var(--dim);
+  letter-spacing: 0.08em;
+  font-size: 11px;
+}
+.repo-chip { color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.repo-chip.collision, .collision { color: var(--yellow); }
+.picker-query { margin: 8px 0; }
+.picker-list { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow: auto; }
+.picker-list li { padding: 4px 8px; }
+.picker-list li.on { background: var(--bg-2); color: var(--fg); }
 .pct { margin-left: auto; color: var(--dim); font-size: 11px; }
 .phase, .autonomy, .priority {
   font-size: 10px;

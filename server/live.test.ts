@@ -12,6 +12,7 @@ const env: LiveEnv = {
   apiBase: 'https://api.cursor.com',
   defaultRepo: 'https://github.com/lcul123/agentmux',
   bridgeSecret: 'bridge-secret',
+  githubToken: null,
 };
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -28,6 +29,7 @@ describe('live proxy', () => {
       apiBase: 'https://api.cursor.com',
       defaultRepo: 'https://github.com/lcul123/agentmux',
       bridgeEnabled: true,
+      githubConfigured: false,
     });
     expect(JSON.stringify(result.body)).not.toContain('test-key');
     expect(basicAuthHeader('test-key')).toBe(`Basic ${Buffer.from('test-key:').toString('base64')}`);
@@ -99,6 +101,79 @@ describe('live proxy', () => {
     const busy = await handleApi('POST', '/api/live/agents/bc-1/runs', { text: 'hello' }, { env, bridge, fetchImpl });
     expect(busy.status).toBe(409);
     expect(JSON.stringify(busy.body)).toContain('agent_busy');
+  });
+
+  it('does not attach AGENTMUX_DEFAULT_REPO when the launch names no repo', async () => {
+    const calls: { body?: string }[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      calls.push({ body: typeof init?.body === 'string' ? init.body : undefined });
+      return jsonResponse(200, { agent: { id: 'bc-1', status: 'ACTIVE' }, run: { id: 'run-1', status: 'CREATING' } });
+    };
+    const bridge = createBridgeStore(path.join(os.tmpdir(), `agentmux-bridge-${Date.now()}-norepo.json`));
+    const created = await handleApi('POST', '/api/live/agents', { prompt: 'no repo please' }, { env, bridge, fetchImpl });
+    expect(created.status).toBe(200);
+    expect(JSON.parse(calls[0]?.body ?? '{}')).toEqual({ prompt: { text: 'no repo please' } });
+    const branched = await handleApi(
+      'POST',
+      '/api/live/agents',
+      {
+        prompt: 'add rate limiting',
+        repo: 'https://github.com/lcul123/haul-tix',
+        branch: 'feature/login',
+        workOnCurrentBranch: true,
+        autoCreatePR: true,
+      },
+      { env, bridge, fetchImpl },
+    );
+    expect(branched.status).toBe(200);
+    expect(JSON.parse(calls[1]?.body ?? '{}')).toEqual({
+      prompt: { text: 'add rate limiting' },
+      repos: [{ url: 'https://github.com/lcul123/haul-tix', startingRef: 'feature/login' }],
+      workOnCurrentBranch: true,
+      autoCreatePR: true,
+    });
+  });
+
+  it('caches GET /v0/repositories and refuses a refresh inside the rate limit', async () => {
+    const file = path.join(os.tmpdir(), `agentmux-repos-${Date.now()}.json`);
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      calls.push(String(input));
+      return jsonResponse(200, {
+        repositories: [{ owner: 'lcul123', name: 'haul-tix', repository: 'https://github.com/lcul123/haul-tix' }],
+      });
+    };
+    const bridge = createBridgeStore(path.join(os.tmpdir(), `agentmux-bridge-${Date.now()}-repos.json`));
+    const first = await handleApi('POST', '/api/live/repos/refresh', undefined, { env, bridge, fetchImpl, repoCacheFile: file, now: 1_000_000 });
+    expect(first.status).toBe(200);
+    expect(calls.some((url) => url.endsWith('/v0/repositories'))).toBe(true);
+    const again = await handleApi('POST', '/api/live/repos/refresh', undefined, { env, bridge, fetchImpl, repoCacheFile: file, now: 1_001_000 });
+    expect(again.status).toBe(429);
+    expect(JSON.stringify(again.body)).toContain('5 repository lists');
+    expect(calls.filter((url) => url.endsWith('/v0/repositories'))).toHaveLength(1);
+    const cached = await handleApi('GET', '/api/live/repos', undefined, { env, bridge, fetchImpl, repoCacheFile: file });
+    expect(JSON.stringify(cached.body)).toContain('haul-tix');
+  });
+
+  it('shows the GitHub token guide and creates a repo without calling the installations API', async () => {
+    const bridge = createBridgeStore(path.join(os.tmpdir(), `agentmux-bridge-${Date.now()}-gh.json`));
+    const guide = await handleApi('POST', '/api/github/repos', { name: 'tic-tac-toe', private: true }, { env, bridge, fetchImpl: async () => { throw new Error('github should not be called'); } });
+    expect(guide.status).toBe(200);
+    expect(JSON.stringify(guide.body)).toContain('GITHUB_TOKEN is not set');
+    expect(JSON.stringify(guide.body)).toContain('settings/installations');
+
+    const calls: { url: string; body?: string }[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), body: typeof init?.body === 'string' ? init.body : undefined });
+      return jsonResponse(201, { id: 9, name: 'tic-tac-toe', full_name: 'lcul123/tic-tac-toe', html_url: 'https://github.com/lcul123/tic-tac-toe', owner: { login: 'lcul123' } });
+    };
+    const file = path.join(os.tmpdir(), `agentmux-repos-${Date.now()}-new.json`);
+    const created = await handleApi('POST', '/api/github/repos', { name: 'tic-tac-toe', private: true }, { env: { ...env, githubToken: 'gh-token' }, bridge, fetchImpl, repoCacheFile: file });
+    expect(created.status).toBe(201);
+    expect(JSON.parse(calls[0]?.body ?? '{}')).toMatchObject({ name: 'tic-tac-toe', private: true, auto_init: true });
+    expect(calls.some((call) => call.url.includes('/installations'))).toBe(false);
+    expect(JSON.stringify(created.body)).toContain('https://github.com/lcul123/tic-tac-toe');
+    expect(JSON.stringify(created.body)).toContain('All repositories');
   });
 });
 

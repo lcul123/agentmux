@@ -92,15 +92,30 @@ export function isPlaceholder(agent: AgentNode): boolean {
   return agent.origin !== 'agent' && agent.origin !== 'project' && agent.origin !== 'bridge';
 }
 
-export function planCreate(prompt: string, repo: string | null, replaceAgentId?: string): PlannedSend | { error: string } {
-  const text = prompt.trim();
-  if (!text) return { error: 'usage: :spawn <prompt>' };
-  const body: { prompt: string; repo?: string } = { prompt: text };
-  if (repo) body.repo = repo;
+export function planCreate(spec: {
+  prompt: string;
+  repoUrl?: string | null;
+  branch?: string;
+  prUrl?: string;
+  workOnCurrentBranch?: boolean;
+  autoCreatePR?: boolean;
+  replaceAgentId?: string;
+}): PlannedSend | { error: string } {
+  const text = spec.prompt.trim();
+  if (!text) return { error: 'usage: :mission [repo[@branch|#pr]] [+here] [+pr] <prompt>' };
+  const body: Record<string, unknown> = { prompt: text };
+  if (spec.repoUrl) {
+    body.repo = spec.repoUrl;
+    if (spec.branch) body.branch = spec.branch;
+    if (spec.prUrl) body.prUrl = spec.prUrl;
+    if (spec.workOnCurrentBranch) body.workOnCurrentBranch = true;
+    if (spec.autoCreatePR) body.autoCreatePR = true;
+  }
+  const where = spec.repoUrl ? spec.repoUrl.replace(/^https?:\/\/github\.com\//, '') : 'no repo';
   return {
-    label: 'launch cloud agent',
+    label: `launch cloud agent · ${where}`,
     refreshAfter: true,
-    replaceAgentId,
+    replaceAgentId: spec.replaceAgentId,
     requests: [{ method: 'POST', path: '/api/live/agents', body }],
   };
 }
@@ -121,10 +136,25 @@ export function cursorFollowUpBody(text: string, steer: boolean): { prompt: { te
   return steer ? { prompt: { text }, delivery: 'steer' } : { prompt: { text } };
 }
 
-export function cursorCreateBody(prompt: string, repo?: string, name?: string): Record<string, unknown> {
-  const body: Record<string, unknown> = { prompt: { text: prompt } };
-  if (name) body.name = name.slice(0, 100);
-  if (repo) body.repos = [{ url: repo, startingRef: 'main' }];
+export function cursorCreateBody(input: {
+  prompt: string;
+  repo?: string;
+  branch?: string;
+  prUrl?: string;
+  workOnCurrentBranch?: boolean;
+  autoCreatePR?: boolean;
+  name?: string;
+}): Record<string, unknown> {
+  const body: Record<string, unknown> = { prompt: { text: input.prompt } };
+  if (input.name) body.name = input.name.slice(0, 100);
+  if (input.repo) {
+    const repo: Record<string, unknown> = { url: input.repo };
+    if (input.prUrl) repo.prUrl = input.prUrl;
+    else if (input.branch) repo.startingRef = input.branch;
+    body.repos = [repo];
+    if (input.workOnCurrentBranch) body.workOnCurrentBranch = true;
+    if (input.autoCreatePR) body.autoCreatePR = true;
+  }
   return body;
 }
 

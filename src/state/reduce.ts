@@ -6,6 +6,7 @@ import { advance } from '../sim/advance';
 import { decisionReply, directiveReply } from '../sim/respond';
 import { phaseForAgent } from '../live/normalize';
 import { isPlaceholder, planArchive, planBroadcast, planCancel, planCreate, planDecision, planSend } from '../live/plan';
+import { applyGranted, effectivePlace, filterKnownRepos, mergeRepos, parseLaunchLine, repoLabel, reposFromAgents, resolveLaunch } from '../live/target';
 import { quoteTurn } from '../sim/text';
 import { buildDrill, buildFreeplay } from '../sim/world';
 import { nextAutonomy, nextPriority } from '../status';
@@ -21,7 +22,9 @@ import type {
   UndoEntry,
   WorldSeed,
   Zoom,
+  KnownRepo,
   LiveOp,
+  RepoGroup,
   SimSnapshot,
 } from '../types';
 import { completeCommand, parseCommand } from './command';
@@ -77,7 +80,7 @@ class Edit {
 }
 
 function install(
-  prev: Pick<AppState, 'notes' | 'commandHistory' | 'liveConfigured' | 'defaultRepo'>,
+  prev: Pick<AppState, 'notes' | 'commandHistory' | 'liveConfigured' | 'defaultRepo' | 'knownRepos' | 'lastLaunch' | 'pinnedLaunch'>,
   seed: WorldSeed,
   practice: AppState['practice'],
   drillId: number | null,
@@ -140,12 +143,18 @@ function install(
     setupGuide: false,
     pendingLive: null,
     simSnapshot: null,
+    repoGroup: 'mission',
+    knownRepos: prev.knownRepos ?? [],
+    lastLaunch: prev.lastLaunch ?? null,
+    pinnedLaunch: prev.pinnedLaunch ?? null,
+    repoPicker: null,
+    repoSetup: null,
   };
 }
 
 export function createInitialState(now: number): AppState {
   return install(
-    { notes: '', commandHistory: [], liveConfigured: null, defaultRepo: null },
+    { notes: '', commandHistory: [], liveConfigured: null, defaultRepo: null, knownRepos: [], lastLaunch: null, pinnedLaunch: null },
     buildFreeplay(now),
     'FREEPLAY',
     null,
@@ -205,6 +214,148 @@ function queueLive(edit: Edit, planned: { label: string; requests: LiveOp['reque
   });
 }
 
+function catalog(state: AppState): KnownRepo[] {
+  return mergeRepos(state.knownRepos, reposFromAgents(state.agents));
+}
+
+function launchLive(edit: Edit, line: string, replaceAgentId?: string): void {
+  const known = catalog(edit.state);
+  const parsed = parseLaunchLine(line, known);
+  if (!parsed.prompt) {
+    edit.msg('usage: :mission [repo[@branch|#pr]] [+here] [+pr] <prompt>');
+    return;
+  }
+  const focusedAgent = replaceAgentId ? agentById(edit.state, replaceAgentId) : active(edit);
+  const place = effectivePlace(edit.state.agents, focusedAgent);
+  const resolved = resolveLaunch({
+    token: parsed.token,
+    explicitNone: parsed.explicitNone,
+    here: parsed.here,
+    autoPr: parsed.autoPr,
+    known,
+    focused: place.repoUrl ? place : undefined,
+    pinned: edit.state.pinnedLaunch,
+    last: edit.state.lastLaunch,
+    fallbackRepo: edit.state.defaultRepo,
+  });
+  if ('error' in resolved) {
+    edit.msg(resolved.error);
+    return;
+  }
+  const planned = planCreate({
+    prompt: parsed.prompt,
+    repoUrl: resolved.target.repoUrl,
+    branch: resolved.target.branch,
+    prUrl: resolved.target.prUrl,
+    workOnCurrentBranch: resolved.target.workOnCurrentBranch,
+    autoCreatePR: resolved.target.autoCreatePR,
+    replaceAgentId,
+  });
+  edit.set({ lastLaunch: resolved.target.repoUrl ? resolved.target : edit.state.lastLaunch });
+  queueLive(edit, planned);
+}
+
+function cycleGroup(edit: Edit): void {
+  const order: RepoGroup[] = ['mission', 'repo', 'none'];
+  const next = order[(order.indexOf(edit.state.repoGroup) + 1) % order.length] ?? 'mission';
+  edit.set({ repoGroup: next });
+  edit.msg(`group ${next}`);
+}
+
+function filteredRepos(state: AppState, query: string): KnownRepo[] {
+  return filterKnownRepos(catalog(state), query);
+}
+
+function openRepoPicker(edit: Edit): void {
+  const returnMode = edit.state.mode === 'COMMAND' || edit.state.mode === 'COMPOSE' ? edit.state.mode : 'NORMAL';
+  edit.set({
+    repoPicker: { query: '', index: 0, here: false, autoPr: false, returnMode },
+    statusMessage: 'repo · type to filter · Enter selects · + PR · ! current branch',
+  });
+}
+
+function acceptPicker(edit: Edit): void {
+  const picker = edit.state.repoPicker;
+  if (!picker) return;
+  const options = filteredRepos(edit.state, picker.query);
+  const chosen = options[Math.min(picker.index, Math.max(0, options.length - 1))];
+  const suffix = picker.query.includes('@') ? picker.query.slice(picker.query.indexOf('@')) : picker.query.includes('#') ? picker.query.slice(picker.query.indexOf('#')) : '';
+  let token = '';
+  if (chosen) {
+    const sameName = options.filter((repo) => repo.name.toLowerCase() === chosen.name.toLowerCase()).length;
+    token = `${sameName > 1 ? `${chosen.owner}/${chosen.name}` : chosen.name}${suffix}`;
+  } else if (picker.query.trim()) token = picker.query.trim();
+  if (!token) {
+    edit.msg('no repo selected');
+    return;
+  }
+  const flags = `${picker.here ? ' +here' : ''}${picker.autoPr ? ' +pr' : ''}`;
+  if (picker.returnMode === 'COMMAND') {
+    const command = edit.state.command;
+    const insert = `${token}${flags} `;
+    const next = command.length === 0 || command.endsWith(' ') ? `${command}${insert}` : `${command} ${insert}`;
+    edit.set({ repoPicker: null, mode: 'COMMAND', command: next, commandCursor: next.length, statusMessage: `target ${token}` });
+    return;
+  }
+  const resolved = resolveLaunch({
+    token,
+    explicitNone: false,
+    here: picker.here,
+    autoPr: picker.autoPr,
+    known: catalog(edit.state),
+    pinned: null,
+    last: null,
+    fallbackRepo: null,
+  });
+  if ('error' in resolved) {
+    edit.set({ repoPicker: null, mode: picker.returnMode, statusMessage: resolved.error });
+    return;
+  }
+  edit.set({
+    repoPicker: null,
+    mode: picker.returnMode,
+    pinnedLaunch: resolved.target,
+    statusMessage: `pinned ${repoLabel(resolved.target)} · next launch uses it`,
+  });
+}
+
+function handlePickerKey(edit: Edit, key: string): void {
+  const picker = edit.state.repoPicker;
+  if (!picker) return;
+  if (key === '<Esc>') {
+    edit.set({ repoPicker: null, mode: picker.returnMode, statusMessage: 'repo picker closed' });
+    return;
+  }
+  if (key === '+') {
+    edit.set({ repoPicker: { ...picker, autoPr: !picker.autoPr } });
+    return;
+  }
+  if (key === '!') {
+    edit.set({ repoPicker: { ...picker, here: !picker.here } });
+    return;
+  }
+  const options = filteredRepos(edit.state, picker.query);
+  if (key === '<C-n>' || key === '<Down>') {
+    edit.set({ repoPicker: { ...picker, index: options.length ? (picker.index + 1) % options.length : 0 } });
+    return;
+  }
+  if (key === '<C-p>' || key === '<Up>') {
+    edit.set({ repoPicker: { ...picker, index: options.length ? (picker.index - 1 + options.length) % options.length : 0 } });
+    return;
+  }
+  if (key === '<CR>') {
+    acceptPicker(edit);
+    return;
+  }
+  if (key === '<BS>') {
+    edit.set({ repoPicker: { ...picker, query: picker.query.slice(0, -1), index: 0 } });
+    return;
+  }
+  if (key === '<Space>' || key.length === 1) {
+    edit.set({ repoPicker: { ...picker, query: picker.query + (key === '<Space>' ? ' ' : key), index: 0 } });
+  }
+}
+
 function rememberSim(edit: Edit): void {
   if (edit.state.simSnapshot || edit.state.fleetSource === 'LIVE') return;
   const snap: SimSnapshot = {
@@ -236,7 +387,14 @@ function enterLive(edit: Edit): void {
     drillCelebrated: false,
     setupGuide: needsKey,
   });
-  queueLive(edit, { label: 'refresh fleet', requests: [{ method: 'GET', path: '/api/live/fleet' }], refreshAfter: false });
+  queueLive(edit, {
+    label: 'refresh fleet',
+    requests: [
+      { method: 'GET', path: '/api/live/fleet' },
+      { method: 'GET', path: '/api/live/repos' },
+    ],
+    refreshAfter: false,
+  });
   if (needsKey) edit.msg('live mode needs CURSOR_API_KEY — bridge events still sync');
 }
 
@@ -511,7 +669,7 @@ function sendDirective(
   if (edit.state.fleetSource === 'LIVE') {
     const directive = [text.trim(), quote?.trim()].filter(Boolean).join('\n\n');
     if (tag === 'DIRECTION') queueLive(edit, planDecision(agent, 'custom', text.trim() || 'custom direction'));
-    else if (isPlaceholder(agent)) queueLive(edit, planCreate(directive, edit.state.defaultRepo, agent.id));
+    else if (isPlaceholder(agent)) launchLive(edit, directive, agent.id);
     else queueLive(edit, planSend(agent, tag === 'STEER' ? 'steer' : 'direct', directive));
     return;
   }
@@ -996,12 +1154,36 @@ function runCommand(edit: Edit, raw: string): void {
       edit.msg(parsed.message);
       return;
     case 'mission':
-      if (edit.state.fleetSource === 'LIVE') queueLive(edit, planCreate(parsed.name, edit.state.defaultRepo));
+      if (edit.state.fleetSource === 'LIVE') launchLive(edit, parsed.name);
       else spawnMission(edit, parsed.name);
       return;
     case 'spawn':
-      if (edit.state.fleetSource === 'LIVE') queueLive(edit, planCreate(parsed.prompt, edit.state.defaultRepo));
+      if (edit.state.fleetSource === 'LIVE') launchLive(edit, parsed.prompt);
       else spawnMission(edit, parsed.prompt);
+      return;
+    case 'repos':
+      if (edit.state.fleetSource !== 'LIVE') edit.msg('repos is a live-mode command · :mode live');
+      else
+        queueLive(edit, {
+          label: parsed.refresh ? 'refresh repos' : 'repos',
+          requests: [{ method: parsed.refresh ? 'POST' : 'GET', path: parsed.refresh ? '/api/live/repos/refresh' : '/api/live/repos' }],
+          refreshAfter: false,
+        });
+      return;
+    case 'repo-new':
+      if (edit.state.fleetSource !== 'LIVE') edit.msg('repo new is a live-mode command · :mode live');
+      else
+        queueLive(edit, {
+          label: `create ${parsed.name}`,
+          requests: [{ method: 'POST', path: '/api/github/repos', body: { name: parsed.name, private: parsed.isPrivate, launch: parsed.launch } }],
+          refreshAfter: false,
+        });
+      return;
+    case 'group':
+      if (parsed.group) {
+        edit.set({ repoGroup: parsed.group });
+        edit.msg(`group ${parsed.group}`);
+      } else cycleGroup(edit);
       return;
     case 'mode':
       if (parsed.source === 'live') enterLive(edit);
@@ -1249,6 +1431,12 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
       edit.set({ mode: 'COMMAND', command: 'mission ', commandCursor: 8, commandHistoryIndex: null });
       edit.msg(':mission');
       return;
+    case 'group.cycle':
+      cycleGroup(edit);
+      return;
+    case 'repo.pick':
+      openRepoPicker(edit);
+      return;
     case 'fleet.refresh':
       if (edit.state.fleetSource !== 'LIVE') edit.msg('refresh is a live-mode command · :mode live');
       else if (!edit.state.pendingLive) queueLive(edit, { label: 'refresh fleet', requests: [{ method: 'GET', path: '/api/live/fleet' }], refreshAfter: false });
@@ -1373,6 +1561,7 @@ function cycleCompletion(edit: Edit, dir: number): boolean {
 
 function handleComposeKey(edit: Edit, key: string): void {
   const compose = edit.state.compose;
+  if (key === '<C-r>') return openRepoPicker(edit);
   if (key === '<CR>') return sendCompose(edit);
   if (key === '<S-CR>') return edit.set({ compose: { ...compose, ...insertAt(compose.text, compose.cursor, '\n') } });
   if (key === '<BS>') return edit.set({ compose: { ...compose, ...backspaceAt(compose.text, compose.cursor) } });
@@ -1393,6 +1582,7 @@ function handleComposeKey(edit: Edit, key: string): void {
 function handleCommandKey(edit: Edit, key: string): void {
   const text = edit.state.command;
   const cursor = edit.state.commandCursor;
+  if (key === '<C-r>') return openRepoPicker(edit);
   if (key === '<CR>') return runCommand(edit, text);
   if (key === '<BS>') {
     if (cursor === 0 && text === '') return edit.set({ mode: 'NORMAL' });
@@ -1446,7 +1636,7 @@ function handleSearchKey(edit: Edit, key: string): void {
 }
 
 function escapeTo(state: AppState): AppState {
-  const cleared = { pendingKeys: [] as string[], pendingResolvable: false, resolvableLabel: null, whichKey: null, showcmd: '', notesFocused: false, notesArmed: false, setupGuide: false };
+  const cleared = { pendingKeys: [] as string[], pendingResolvable: false, resolvableLabel: null, whichKey: null, showcmd: '', notesFocused: false, notesArmed: false, setupGuide: false, repoSetup: null };
   if (state.mode === 'COMPOSE') return { ...state, ...cleared, mode: 'NORMAL', compose: emptyCompose(), statusMessage: 'compose canceled' };
   if (state.mode === 'COMMAND') return { ...state, ...cleared, mode: 'NORMAL', command: '', commandCursor: 0, statusMessage: '' };
   if (state.mode === 'SEARCH') return { ...state, ...cleared, mode: 'NORMAL', search: '', streamFilter: '', statusMessage: 'search cleared' };
@@ -1463,6 +1653,11 @@ export function handleKey(state: AppState, key: string, now: number): AppState {
   if (recorded.notesFocused) {
     if (key === '<Esc>') return { ...recorded, notesFocused: false };
     return recorded;
+  }
+  if (recorded.repoPicker) {
+    const edit = new Edit(recorded, now);
+    handlePickerKey(edit, key);
+    return finish(edit.state);
   }
   if (recorded.cheatsheetOpen) {
     if (key === '<Esc>' || key === '?' || key === 'q') return { ...recorded, cheatsheetOpen: false };
@@ -1604,6 +1799,7 @@ export function reducer(state: AppState, event: AppEvent): AppState {
         pulseIndex: Math.max(0, event.pulse.length - 1),
         activeAgentId,
         focusTurnId,
+        knownRepos: mergeRepos(state.knownRepos, reposFromAgents(event.agents)),
         statusMessage: event.message ?? state.statusMessage,
       };
     }
@@ -1611,7 +1807,20 @@ export function reducer(state: AppState, event: AppEvent): AppState {
       if (state.pendingLive?.id !== event.id) return state;
       const replaceId = state.pendingLive.replaceAgentId;
       let next: AppState = { ...state, now: event.now, pendingLive: null, statusMessage: event.message };
+      if (event.repositories) {
+        next = {
+          ...next,
+          knownRepos: event.replaceGranted ? applyGranted(next.knownRepos, event.repositories) : mergeRepos(next.knownRepos, event.repositories),
+        };
+      }
+      if (event.repoSetup) next = { ...next, repoSetup: event.repoSetup };
+      if (event.created) next = { ...next, knownRepos: mergeRepos(next.knownRepos, [{ ...event.created, granted: false }]) };
       if (event.ok && event.launched && replaceId) next = bindLaunch(next, replaceId, event.launched);
+      if (event.ok && event.created && event.launchAfter) {
+        const edit = new Edit(next, event.now);
+        launchLive(edit, `${event.created.name}@main ${event.launchAfter}`);
+        return finish(edit.state);
+      }
       return next;
     }
     default: {
@@ -1642,6 +1851,10 @@ function bindLaunch(
             externalId: launched.id,
             latestRunId: launched.latestRunId ?? null,
             dashboardUrl: launched.url,
+            repoUrl: agent.repoUrl || state.lastLaunch?.repoUrl || undefined,
+            branch: agent.branch || state.lastLaunch?.branch,
+            prUrl: agent.prUrl || state.lastLaunch?.prUrl,
+            workOnCurrentBranch: agent.workOnCurrentBranch || state.lastLaunch?.workOnCurrentBranch,
             apiStatus: launched.status,
             phase,
             intent: phase === 'EXECUTING' ? 'run in progress' : 'launch accepted',

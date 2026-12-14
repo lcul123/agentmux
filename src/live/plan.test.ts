@@ -59,12 +59,26 @@ describe('live dispatch', () => {
   });
 
   it('builds the create-agent body with the documented prompt and repos shape', () => {
-    expect(cursorCreateBody('Add a README', 'https://github.com/lcul123/agentmux', 'readme')).toEqual({
+    expect(cursorCreateBody({ prompt: 'Add a README', repo: 'https://github.com/lcul123/agentmux', name: 'readme', branch: 'main' })).toEqual({
       prompt: { text: 'Add a README' },
       name: 'readme',
       repos: [{ url: 'https://github.com/lcul123/agentmux', startingRef: 'main' }],
     });
-    expect(planCreate('Add a README', 'https://github.com/lcul123/agentmux')).toMatchObject({
+    expect(
+      cursorCreateBody({
+        prompt: 'Review it',
+        repo: 'https://github.com/lcul123/haul-tix',
+        prUrl: 'https://github.com/lcul123/haul-tix/pull/482',
+        workOnCurrentBranch: true,
+        autoCreatePR: true,
+      }),
+    ).toEqual({
+      prompt: { text: 'Review it' },
+      repos: [{ url: 'https://github.com/lcul123/haul-tix', prUrl: 'https://github.com/lcul123/haul-tix/pull/482' }],
+      workOnCurrentBranch: true,
+      autoCreatePR: true,
+    });
+    expect(planCreate({ prompt: 'Add a README', repoUrl: 'https://github.com/lcul123/agentmux' })).toMatchObject({
       requests: [{ method: 'POST', path: '/api/live/agents', body: { prompt: 'Add a README', repo: 'https://github.com/lcul123/agentmux' } }],
     });
   });

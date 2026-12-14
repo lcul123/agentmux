@@ -1,3 +1,4 @@
+import { collisionIds, effectivePlace, shortRepo } from '../live/target';
 import type { ActionType, AgentNode, AppState, Turn, Zoom } from '../types';
 
 export const CONSTRAINT_CATALOG = [
@@ -62,6 +63,8 @@ export interface TreeRow {
   hasKids: boolean;
   guide: string;
   progressLabel: string;
+  groupLabel?: string;
+  collision?: boolean;
 }
 
 function walk(
@@ -80,6 +83,7 @@ function walk(
     hasKids: kids.length > 0,
     guide: depth === 0 ? '' : guideFor(ancestorLast),
     progressLabel: kids.length > 0 ? `${node.progress}% · ${done}/${kids.length}` : `${node.progress}%`,
+    collision: collisionIds(state.agents).has(node.id),
   });
   if (!ignoreFold && node.folded) return;
   kids.forEach((child, index) => {
@@ -95,7 +99,58 @@ function guideFor(flags: boolean[]): string {
   return guide;
 }
 
+function groupedRows(state: AppState): TreeRow[] {
+  const hits = collisionIds(state.agents);
+  const decorated = state.agents
+    .filter((agent) => !agent.archived)
+    .map((agent) => {
+      const place = effectivePlace(state.agents, agent);
+      const repo = shortRepo(place.repoUrl) || '(no repo)';
+      const branch = place.prUrl ? 'pr' : place.branch || 'default';
+      return { agent, repo, branch };
+    })
+    .sort((a, b) => a.repo.localeCompare(b.repo) || a.branch.localeCompare(b.branch) || (a.agent.slot ?? 99) - (b.agent.slot ?? 99) || a.agent.born - b.agent.born);
+  let last = '';
+  return decorated.map((row) => {
+    const label = `${row.repo} · ${row.branch}`;
+    const groupLabel = label === last ? undefined : label;
+    last = label;
+    const kids = childrenOf(state, row.agent.id);
+    const done = kids.filter((child) => child.phase === 'COMPLETE').length;
+    return {
+      agent: row.agent,
+      depth: 0,
+      hasKids: false,
+      guide: '',
+      progressLabel: kids.length > 0 ? `${row.agent.progress}% · ${done}/${kids.length}` : `${row.agent.progress}%`,
+      groupLabel,
+      collision: hits.has(row.agent.id),
+    };
+  });
+}
+
+function flatRows(state: AppState): TreeRow[] {
+  const hits = collisionIds(state.agents);
+  return state.agents
+    .filter((agent) => !agent.archived)
+    .sort((a, b) => (a.slot ?? 99) - (b.slot ?? 99) || a.born - b.born)
+    .map((agent) => {
+      const kids = childrenOf(state, agent.id);
+      const done = kids.filter((child) => child.phase === 'COMPLETE').length;
+      return {
+        agent,
+        depth: 0,
+        hasKids: false,
+        guide: '',
+        progressLabel: kids.length > 0 ? `${agent.progress}% · ${done}/${kids.length}` : `${agent.progress}%`,
+        collision: hits.has(agent.id),
+      };
+    });
+}
+
 export function treeRows(state: AppState, ignoreFold = false): TreeRow[] {
+  if (!ignoreFold && state.repoGroup === 'repo') return groupedRows(state);
+  if (!ignoreFold && state.repoGroup === 'none') return flatRows(state);
   const roots = state.agents
     .filter((agent) => !agent.parentId && !agent.archived)
     .sort((a, b) => (a.slot ?? 99) - (b.slot ?? 99) || a.born - b.born);

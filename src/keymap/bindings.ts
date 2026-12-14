@@ -42,6 +42,8 @@ export const BINDINGS: Binding[] = [
   bind(['[', 'n'], 'attention.prev', 'previous decision', [...N], 'Fleet'),
   bind([']', 'e'], 'pulse.next', 'next pulse event', [...N], 'Fleet'),
   bind(['[', 'e'], 'pulse.prev', 'previous pulse event', [...N], 'Fleet'),
+  bind(['g', 'r'], 'group.cycle', 'group repo, mission, or flat', [...N], 'Fleet'),
+  bind(['<C-r>'], 'repo.pick', 'pick a repo or branch', [...N], 'Fleet'),
   bind(['z', 'a'], 'fold.toggle', 'toggle sub-agents', [...N], 'Fleet'),
   bind(['z', 'o'], 'fold.open', 'expand sub-agents', [...N], 'Fleet'),
   bind(['z', 'c'], 'fold.close', 'collapse sub-agents', [...N], 'Fleet'),
@@ -99,7 +101,13 @@ export const BINDINGS: Binding[] = [
 ];
 
 export const COMMANDS = [
-  { name: 'mission', usage: ':mission <name>', detail: 'Open a new top-level mission.' },
+  { name: 'mission', usage: ':mission [repo[@branch|#pr]] [+here] [+pr] <prompt>', detail: 'Launch into a repo. none skips every repo. +here pushes the branch. +pr opens a PR.' },
+  { name: 'spawn', usage: ':spawn [repo[@branch|#pr]] <prompt>', detail: 'Same launch syntax as :mission.' },
+  { name: 'group', usage: ':group repo|mission|none', detail: 'Group the fleet by repo and branch, by mission, or flat. gr cycles.' },
+  { name: 'repos', usage: ':repos [refresh]', detail: 'Show the cached Cursor repo list, or refresh it (5/min, 30/hr).' },
+  { name: 'repo', usage: ':repo new <name> [--private|--public] [--launch <prompt>]', detail: 'Create a GitHub repo with GITHUB_TOKEN. main is initialized.' },
+  { name: 'mode', usage: ':mode live|sim', detail: 'Switch between the live fleet and the simulator.' },
+  { name: 'refresh', usage: ':refresh', detail: 'Reload the live fleet.' },
   { name: 'broadcast', usage: ':broadcast <msg>', detail: 'Send one directive to every mission.' },
   { name: 'pause', usage: ':pause', detail: 'Pause or resume the focused agent.' },
   { name: 'pace', usage: ':pace slow|normal|chaos|pause', detail: 'Set how fast the fleet moves on its own.' },

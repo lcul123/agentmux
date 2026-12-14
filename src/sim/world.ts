@@ -58,6 +58,10 @@ function node(
     folded?: boolean;
     ownConstraints?: string[];
     attentionSince?: number | null;
+    repoUrl?: string;
+    branch?: string;
+    prUrl?: string;
+    workOnCurrentBranch?: boolean;
   },
   born: number,
 ): AgentNode {
@@ -79,6 +83,11 @@ function node(
     phase: fields.phase,
     progress: fields.progress,
     intent: fields.intent,
+    origin: 'sim',
+    repoUrl: fields.repoUrl,
+    branch: fields.branch,
+    prUrl: fields.prUrl,
+    workOnCurrentBranch: fields.workOnCurrentBranch,
   };
 }
 
@@ -185,6 +194,9 @@ export function buildFreeplay(now: number): WorldSeed {
       autonomy: 'AUTONOMOUS',
       priority: 'HIGH',
       ownConstraints: ['No breaking API changes', 'Keep p99 < 40ms'],
+      repoUrl: 'https://github.com/lcul123/haul-tix',
+      branch: 'main',
+      workOnCurrentBranch: true,
     },
     nb(),
   );
@@ -213,6 +225,9 @@ export function buildFreeplay(now: number): WorldSeed {
       progress: 45,
       intent: 'stress-testing webhook replay edge cases',
       autonomy: 'AUTONOMOUS',
+      repoUrl: 'https://github.com/lcul123/haul-tix',
+      branch: 'main',
+      workOnCurrentBranch: true,
     },
     nb(),
   );
@@ -237,6 +252,8 @@ export function buildFreeplay(now: number): WorldSeed {
       intent: 'waiting on the conflict-resolution direction',
       autonomy: 'CHECKPOINT',
       attentionSince: now,
+      repoUrl: 'https://github.com/lcul123/haul-tix',
+      branch: 'feature/presence',
     },
     nb(),
   );
@@ -276,6 +293,8 @@ export function buildFreeplay(now: number): WorldSeed {
       intent: 'deciding which sub-agents to spawn',
       autonomy: 'COLLABORATIVE',
       priority: 'NORMAL',
+      repoUrl: 'https://github.com/lcul123/agentmux',
+      branch: 'main',
     },
     nb(),
   );
@@ -295,6 +314,8 @@ export function buildFreeplay(now: number): WorldSeed {
       autonomy: 'AUTONOMOUS',
       priority: 'BACKGROUND',
       ownConstraints: ['No read outage'],
+      repoUrl: 'https://github.com/lcul123/haul-tix',
+      branch: 'feature/sessions',
     },
     nb(),
   );

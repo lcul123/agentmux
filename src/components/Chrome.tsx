@@ -1,4 +1,5 @@
 import type { Dispatch } from 'react';
+import { filterKnownRepos, mergeRepos, reposFromAgents } from '../live/target';
 import { COMMANDS, BINDINGS } from '../keymap/bindings';
 import { displayKey } from '../keyboard';
 import { drillById, drillStatus, DRILLS } from '../drills/logic';
@@ -121,9 +122,46 @@ export function CommandBar({ state }: { state: AppState }) {
   return null;
 }
 
+function RepoPicker({ state }: { state: AppState }) {
+  const picker = state.repoPicker;
+  if (!picker) return null;
+  const options = filterKnownRepos(mergeRepos(state.knownRepos, reposFromAgents(state.agents)), picker.query);
+  const index = options.length ? Math.min(picker.index, options.length - 1) : 0;
+  const start = Math.max(0, index - 6);
+  const visible = options.slice(start, start + 12);
+  return (
+    <div className="overlay" role="dialog" aria-label="Repositories">
+      <div className="sheet picker" data-testid="repo-picker">
+        <div className="sheet-head">
+          <h2>REPOS</h2>
+          <span className="dim">
+            {picker.here ? '+here ' : ''}
+            {picker.autoPr ? '+pr' : ''}
+          </span>
+        </div>
+        <p className="picker-query" data-testid="repo-query">
+          {picker.query || 'filter…'}
+          <span className="cursor-block"> </span>
+        </p>
+        {options.length === 0 ? <p className="dim">No matching repos. :repos refresh, or type owner/name.</p> : null}
+        <ul className="picker-list">
+          {visible.map((repo, offset) => (
+            <li key={repo.repository} className={start + offset === index ? 'on' : ''} data-testid={`repo-option-${repo.name}`}>
+              {repo.owner}/{repo.name}
+              {repo.granted ? '' : ' · seen'}
+            </li>
+          ))}
+        </ul>
+        <p className="dim">Enter selects · C-n/C-p move · + PR · ! current branch · Esc closes</p>
+      </div>
+    </div>
+  );
+}
+
 export function Overlays({ state, dispatch }: { state: AppState; dispatch: Dispatch<AppEvent> }) {
   return (
     <>
+      {state.repoPicker ? <RepoPicker state={state} /> : null}
       {state.cheatsheetOpen ? <Cheatsheet dispatch={dispatch} /> : null}
       {state.drillPickerOpen ? <DrillPicker dispatch={dispatch} /> : null}
       {state.drillOverlay && state.drillId ? <DrillComplete state={state} dispatch={dispatch} /> : null}

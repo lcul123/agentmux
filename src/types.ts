@@ -85,7 +85,36 @@ export interface AgentNode {
   latestRunId?: string | null;
   dashboardUrl?: string;
   repoUrl?: string;
+  branch?: string;
+  prUrl?: string;
+  workOnCurrentBranch?: boolean;
   apiStatus?: string;
+}
+
+export interface KnownRepo {
+  owner: string;
+  name: string;
+  repository: string;
+  granted: boolean;
+}
+
+export interface LaunchTarget {
+  repoUrl: string | null;
+  branch?: string;
+  prUrl?: string;
+  workOnCurrentBranch?: boolean;
+  autoCreatePR?: boolean;
+  source: 'inline' | 'pinned' | 'focused' | 'last' | 'default' | 'none';
+}
+
+export type RepoGroup = 'mission' | 'repo' | 'none';
+
+export interface RepoPicker {
+  query: string;
+  index: number;
+  here: boolean;
+  autoPr: boolean;
+  returnMode: Mode;
 }
 
 export interface SpawnSpec {
@@ -313,6 +342,12 @@ export interface AppState {
   setupGuide: boolean;
   pendingLive: LiveOp | null;
   simSnapshot: SimSnapshot | null;
+  repoGroup: RepoGroup;
+  knownRepos: KnownRepo[];
+  lastLaunch: LaunchTarget | null;
+  pinnedLaunch: LaunchTarget | null;
+  repoPicker: RepoPicker | null;
+  repoSetup: string | null;
 }
 
 export interface LiveRequest {
@@ -374,4 +409,16 @@ export type AppEvent =
   | { type: 'DRAWER'; tab: DrawerTab | null; now: number }
   | { type: 'HEALTH'; configured: boolean; defaultRepo: string | null }
   | { type: 'APPLY_FLEET'; agents: AgentNode[]; turns: Turn[]; pulse: PulseEvent[]; now: number; message?: string }
-  | { type: 'LIVE_DONE'; id: string; ok: boolean; message: string; now: number; launched?: { replaceId: string; id: string; name?: string; status?: string; latestRunId?: string | null; url?: string } };
+  | {
+      type: 'LIVE_DONE';
+      id: string;
+      ok: boolean;
+      message: string;
+      now: number;
+      launched?: { replaceId: string; id: string; name?: string; status?: string; latestRunId?: string | null; url?: string };
+      repositories?: KnownRepo[];
+      replaceGranted?: boolean;
+      repoSetup?: string | null;
+      created?: KnownRepo | null;
+      launchAfter?: string | null;
+    };

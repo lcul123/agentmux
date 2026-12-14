@@ -3,6 +3,7 @@
 export interface CursorRepo {
   url?: string;
   startingRef?: string;
+  prUrl?: string;
 }
 
 export interface CursorGitBranch {
@@ -23,6 +24,7 @@ export interface CursorAgent {
   latestRunId?: string | null;
   workOnCurrentBranch?: boolean;
   autoCreatePR?: boolean;
+  git?: { branches?: CursorGitBranch[] };
 }
 
 export interface CursorProject {

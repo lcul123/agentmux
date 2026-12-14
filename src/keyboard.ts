@@ -15,6 +15,7 @@ export function normalizeKey(event: RawKey): string | null {
     if (k === 'l') return '<C-l>';
     if (k === 'n') return '<C-n>';
     if (k === 'p') return '<C-p>';
+    if (k === 'r') return '<C-r>';
     return null;
   }
   if (event.key === 'Escape') return '<Esc>';
@@ -53,6 +54,8 @@ export function displayKey(token: string): string {
       return 'C-n';
     case '<C-p>':
       return 'C-p';
+    case '<C-r>':
+      return 'C-r';
     case '<Esc>':
       return 'Esc';
     case '<BS>':

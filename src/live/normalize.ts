@@ -36,8 +36,15 @@ export function progressFor(phase: Phase, explicit?: number): number {
   return 10;
 }
 
-function repoUrl(agent: CursorAgent): string | undefined {
-  return agent.repos?.find((repo) => repo.url)?.url;
+function locate(agent: CursorAgent): { repoUrl?: string; branch?: string; prUrl?: string } {
+  const repo = agent.repos?.find((item) => item.url);
+  const git = agent.git?.branches?.find((item) => item.repoUrl || item.branch || item.prUrl);
+  const gitUrl = git?.repoUrl ? (git.repoUrl.startsWith('http') ? git.repoUrl : `https://${git.repoUrl}`) : undefined;
+  return {
+    repoUrl: repo?.url || gitUrl,
+    branch: git?.branch || (repo?.prUrl ? undefined : repo?.startingRef),
+    prUrl: git?.prUrl || repo?.prUrl,
+  };
 }
 
 function baseNode(partial: Pick<AgentNode, 'id' | 'name' | 'goal' | 'phase' | 'intent' | 'born'> & Partial<AgentNode>): AgentNode {
@@ -180,13 +187,13 @@ export function normalizeFleet(sources: FleetSources): NormalizedFleet {
 
 function cloudAgentNode(agent: CursorAgent, parentId: string | null, slot: number | null, born: number): AgentNode {
   const phase = phaseForAgent(agent.status);
-  const repo = repoUrl(agent);
+  const place = locate(agent);
   return baseNode({
     id: agent.id,
     parentId,
     slot,
     name: agent.name?.trim() || agent.id,
-    goal: repo ? `Work in ${repo}` : 'Cloud agent',
+    goal: place.repoUrl ? `Work in ${place.repoUrl}` : 'Cloud agent',
     phase,
     intent: agent.status === 'ACTIVE' ? 'run in progress' : agent.status === 'IDLE' ? 'idle · follow-ups accepted' : (agent.status ?? 'cloud agent'),
     born,
@@ -194,7 +201,10 @@ function cloudAgentNode(agent: CursorAgent, parentId: string | null, slot: numbe
     externalId: agent.id,
     latestRunId: agent.latestRunId ?? null,
     dashboardUrl: agent.url,
-    repoUrl: repo,
+    repoUrl: place.repoUrl,
+    branch: place.branch,
+    prUrl: place.prUrl,
+    workOnCurrentBranch: agent.workOnCurrentBranch,
     apiStatus: agent.status,
     archived: agent.status === 'ARCHIVED',
   });

@@ -54,6 +54,8 @@ export const ACTION_IDS = [
   'select.fork',
   'command.open',
   'fleet.refresh',
+  'group.cycle',
+  'repo.pick',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];
