@@ -326,6 +326,7 @@ export interface LiveOp {
   label: string;
   requests: LiveRequest[];
   refreshAfter: boolean;
+  replaceAgentId?: string;
 }
 
 export interface SimSnapshot {
@@ -373,4 +374,4 @@ export type AppEvent =
   | { type: 'DRAWER'; tab: DrawerTab | null; now: number }
   | { type: 'HEALTH'; configured: boolean; defaultRepo: string | null }
   | { type: 'APPLY_FLEET'; agents: AgentNode[]; turns: Turn[]; pulse: PulseEvent[]; now: number; message?: string }
-  | { type: 'LIVE_DONE'; id: string; ok: boolean; message: string; now: number };
+  | { type: 'LIVE_DONE'; id: string; ok: boolean; message: string; now: number; launched?: { replaceId: string; id: string; name?: string; status?: string; latestRunId?: string | null; url?: string } };

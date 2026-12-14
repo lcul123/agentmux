@@ -4,7 +4,8 @@ import { BINDINGS } from '../keymap/bindings';
 import { feedKey, resolveAmbiguous } from '../keymap/engine';
 import { advance } from '../sim/advance';
 import { decisionReply, directiveReply } from '../sim/respond';
-import { planArchive, planBroadcast, planCancel, planCreate, planDecision, planSend } from '../live/plan';
+import { phaseForAgent } from '../live/normalize';
+import { isPlaceholder, planArchive, planBroadcast, planCancel, planCreate, planDecision, planSend } from '../live/plan';
 import { quoteTurn } from '../sim/text';
 import { buildDrill, buildFreeplay } from '../sim/world';
 import { nextAutonomy, nextPriority } from '../status';
@@ -181,7 +182,7 @@ function log(edit: Edit, entry: Omit<AppState['actionLog'][number], 'at'>): void
   edit.set({ actionLog: [...edit.state.actionLog, { ...entry, at: edit.now }] });
 }
 
-function queueLive(edit: Edit, planned: { label: string; requests: LiveOp['requests']; refreshAfter: boolean } | { error: string }): void {
+function queueLive(edit: Edit, planned: { label: string; requests: LiveOp['requests']; refreshAfter: boolean; replaceAgentId?: string } | { error: string }): void {
   if ('error' in planned) {
     edit.set({ mode: 'NORMAL', compose: emptyCompose(), statusMessage: planned.error });
     return;
@@ -193,7 +194,13 @@ function queueLive(edit: Edit, planned: { label: string; requests: LiveOp['reque
   edit.set({
     mode: 'NORMAL',
     compose: emptyCompose(),
-    pendingLive: { id: edit.take(), label: planned.label, requests: planned.requests, refreshAfter: planned.refreshAfter },
+    pendingLive: {
+      id: edit.take(),
+      label: planned.label,
+      requests: planned.requests,
+      refreshAfter: planned.refreshAfter,
+      replaceAgentId: planned.replaceAgentId,
+    },
     statusMessage: `${planned.label}…`,
   });
 }
@@ -502,8 +509,10 @@ function sendDirective(
   const agent = active(edit);
   if (!agent) return;
   if (edit.state.fleetSource === 'LIVE') {
+    const directive = [text.trim(), quote?.trim()].filter(Boolean).join('\n\n');
     if (tag === 'DIRECTION') queueLive(edit, planDecision(agent, 'custom', text.trim() || 'custom direction'));
-    else queueLive(edit, planSend(agent, tag === 'STEER' ? 'steer' : 'direct', [text.trim(), quote?.trim()].filter(Boolean).join('\n\n')));
+    else if (isPlaceholder(agent)) queueLive(edit, planCreate(directive, edit.state.defaultRepo, agent.id));
+    else queueLive(edit, planSend(agent, tag === 'STEER' ? 'steer' : 'direct', directive));
     return;
   }
   const payload = [text.trim(), quote?.trim()].filter((part) => part && part.length > 0).join('\n\n');
@@ -987,7 +996,8 @@ function runCommand(edit: Edit, raw: string): void {
       edit.msg(parsed.message);
       return;
     case 'mission':
-      spawnMission(edit, parsed.name);
+      if (edit.state.fleetSource === 'LIVE') queueLive(edit, planCreate(parsed.name, edit.state.defaultRepo));
+      else spawnMission(edit, parsed.name);
       return;
     case 'spawn':
       if (edit.state.fleetSource === 'LIVE') queueLive(edit, planCreate(parsed.prompt, edit.state.defaultRepo));
@@ -1597,14 +1607,50 @@ export function reducer(state: AppState, event: AppEvent): AppState {
         statusMessage: event.message ?? state.statusMessage,
       };
     }
-    case 'LIVE_DONE':
+    case 'LIVE_DONE': {
       if (state.pendingLive?.id !== event.id) return state;
-      return { ...state, now: event.now, pendingLive: null, statusMessage: event.message };
+      const replaceId = state.pendingLive.replaceAgentId;
+      let next: AppState = { ...state, now: event.now, pendingLive: null, statusMessage: event.message };
+      if (event.ok && event.launched && replaceId) next = bindLaunch(next, replaceId, event.launched);
+      return next;
+    }
     default: {
       const _never: never = event;
       return _never;
     }
   }
+}
+
+function bindLaunch(
+  state: AppState,
+  replaceId: string,
+  launched: { id: string; name?: string; status?: string; latestRunId?: string | null; url?: string },
+): AppState {
+  if (!state.agents.some((agent) => agent.id === replaceId)) return state;
+  const phase = phaseForAgent(launched.status);
+  return {
+    ...state,
+    activeAgentId: state.activeAgentId === replaceId ? launched.id : state.activeAgentId,
+    focusTurnId: state.focusTurnId,
+    agents: state.agents.map((agent) =>
+      agent.id === replaceId
+        ? {
+            ...agent,
+            id: launched.id,
+            name: launched.name?.trim() || agent.name,
+            origin: 'agent',
+            externalId: launched.id,
+            latestRunId: launched.latestRunId ?? null,
+            dashboardUrl: launched.url,
+            apiStatus: launched.status,
+            phase,
+            intent: phase === 'EXECUTING' ? 'run in progress' : 'launch accepted',
+            progress: phase === 'EXECUTING' ? 55 : agent.progress,
+          }
+        : agent,
+    ),
+    turns: state.turns.map((turn) => (turn.agentId === replaceId ? { ...turn, agentId: launched.id } : turn)),
+  };
 }
 
 export function tick(state: AppState, now: number): AppState {

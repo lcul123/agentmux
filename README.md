@@ -41,7 +41,7 @@ The proxy uses the Cloud Agents API v1 with Basic auth (`-u KEY:`):
 | `POST /api/live/agents/:id/archive` | `POST /v1/agents/{id}/archive` |
 | `POST /api/live/projects/:id/chat` | `POST /v1/projects/{id}/chats` with `conversationKey: "agentmux"` |
 
-`fm` or `:spawn <prompt>` launches an agent. `i`, `a`, `o`, `r`, `pp`, `ba`, and `bs` send real follow-ups, steers, or project chats. `x` cancels the latest run. `X` archives the agent. `z1` / `z2` / `z3` are the latest summary, run history plus conversation, and the raw API record. Failures show the HTTP status and the API `error.code` / `error.message` on the statusline.
+`fm`, `:spawn <prompt>`, and `:mission <prompt>` launch an agent. With no `AGENTMUX_DEFAULT_REPO`, the create call omits `repos` — the v1 API starts a no-repo agent. A failed launch stays on the statusline as `live <status> <code> <message>` and does not add a local placeholder. If a placeholder is already focused, `i` and Enter launch it with that text as the first prompt and bind the returned agent id. `i`, `a`, `o`, `r`, `pp`, `ba`, and `bs` send real follow-ups, steers, or project chats. `x` cancels the latest run. `X` archives the agent. `z1` / `z2` / `z3` are the latest summary, run history plus conversation, and the raw API record. Failures show the HTTP status and the API `error.code` / `error.message` on the statusline.
 
 ## Grok Bot Webhook Bridge
 

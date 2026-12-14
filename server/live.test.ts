@@ -84,6 +84,18 @@ describe('live proxy', () => {
     );
     expect(accepted.status).toBe(202);
     expect(bridge.get('review-bot')?.summary).toBe('Need a call');
+    const createCalls: { url: string; body?: string }[] = [];
+    const created = await handleApi('POST', '/api/live/agents', { prompt: 'set up a simple browser tic tac toe game' }, {
+      env: { ...env, defaultRepo: null },
+      bridge,
+      fetchImpl: async (input, init) => {
+        createCalls.push({ url: String(input), body: typeof init?.body === 'string' ? init.body : undefined });
+        return jsonResponse(200, { agent: { id: 'bc-tic', name: 'Tic tac toe', status: 'ACTIVE', latestRunId: 'run-tic' }, run: { id: 'run-tic', status: 'CREATING' } });
+      },
+    });
+    expect(created.status).toBe(200);
+    const createCall = createCalls.find((call) => call.url.endsWith('/v1/agents'));
+    expect(JSON.parse(createCall?.body ?? '{}')).toEqual({ prompt: { text: 'set up a simple browser tic tac toe game' } });
     const busy = await handleApi('POST', '/api/live/agents/bc-1/runs', { text: 'hello' }, { env, bridge, fetchImpl });
     expect(busy.status).toBe(409);
     expect(JSON.stringify(busy.body)).toContain('agent_busy');

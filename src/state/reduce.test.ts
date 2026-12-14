@@ -23,6 +23,22 @@ function typeInto(state: ReturnType<typeof createInitialState>, text: string, no
   return next;
 }
 
+function command(state: ReturnType<typeof createInitialState>, line: string) {
+  return handleKey(typeInto(handleKey(state, ':', 1), line, 2), '<CR>', 30);
+}
+
+function liveFleet() {
+  let state = reducer(createInitialState(0), { type: 'HEALTH', configured: true, defaultRepo: 'https://github.com/lcul123/agentmux' });
+  state = command(state, 'mode live');
+  return reducer(state, {
+    type: 'LIVE_DONE',
+    id: state.pendingLive?.id ?? '',
+    ok: true,
+    message: 'refresh fleet ok',
+    now: 40,
+  });
+}
+
 describe('orchestration state', () => {
   it('picks a recommended decision with yd and undoes it', () => {
     let state = createInitialState(0);
@@ -78,6 +94,86 @@ describe('orchestration state', () => {
     state = handleKey(state, '<CR>', 60);
     expect(state.fleetSource).toBe('SIM');
     expect(state.agents.some((agent) => agent.id === 'payments-v2')).toBe(true);
+  });
+
+  it('launches a cloud agent from :mission and :spawn instead of a local node', () => {
+    let state = liveFleet();
+    const before = state.agents.map((agent) => agent.id);
+    state = command(state, 'mission set up a simple browser tic tac toe game');
+    expect(state.agents.map((agent) => agent.id)).toEqual(before);
+    expect(state.pendingLive?.requests[0]).toEqual({
+      method: 'POST',
+      path: '/api/live/agents',
+      body: { prompt: 'set up a simple browser tic tac toe game', repo: 'https://github.com/lcul123/agentmux' },
+    });
+    state = reducer(state, { type: 'LIVE_DONE', id: state.pendingLive?.id ?? '', ok: false, message: 'live 400 validation_error repos url required', now: 50 });
+    expect(state.statusMessage).toBe('live 400 validation_error repos url required');
+    expect(state.agents.map((agent) => agent.id)).toEqual(before);
+    state = command(state, 'spawn add a scoreboard');
+    expect(state.pendingLive?.label).toBe('launch cloud agent');
+    expect(state.agents.some((agent) => agent.name.includes('scoreboard'))).toBe(false);
+  });
+
+  it('turns the first direction on a placeholder into the launch prompt', () => {
+    let state = liveFleet();
+    state = {
+      ...state,
+      defaultRepo: null,
+      pendingLive: null,
+      activeAgentId: 'local-mission',
+      focusTurnId: 'local-turn',
+      agents: [
+        ...state.agents,
+        {
+          id: 'local-mission',
+          slot: 10,
+          parentId: null,
+          name: 'set-up-a-simple-browser-tic-',
+          goal: 'set up a simple browser tic tac toe game',
+          phase: 'PLANNING',
+          progress: 0,
+          intent: 'awaiting direction',
+          autonomy: 'COLLABORATIVE',
+          priority: 'NORMAL',
+          paused: false,
+          archived: false,
+          folded: false,
+          ownConstraints: [],
+          attentionSince: null,
+          epoch: 0,
+          born: 99,
+        },
+      ],
+      turns: [
+        ...state.turns,
+        {
+          id: 'local-turn',
+          agentId: 'local-mission',
+          level: 1,
+          kind: 'system',
+          title: 'mission opened',
+          body: 'set-up-a-simple-browser-tic- is a top-level mission. Direct it with i.',
+          from: 'system',
+          at: 1,
+        },
+      ],
+    };
+    state = handleKey(state, 'i', 10);
+    state = typeInto(state, 'set up a simple browser tic tac toe game', 11);
+    state = handleKey(state, '<CR>', 80);
+    expect(state.pendingLive?.replaceAgentId).toBe('local-mission');
+    expect(state.pendingLive?.requests[0]?.body).toEqual({ prompt: 'set up a simple browser tic tac toe game' });
+    state = reducer(state, {
+      type: 'LIVE_DONE',
+      id: state.pendingLive?.id ?? '',
+      ok: true,
+      message: 'launch cloud agent ok',
+      now: 90,
+      launched: { replaceId: 'local-mission', id: 'bc-tic', name: 'Tic tac toe', status: 'ACTIVE', latestRunId: 'run-tic' },
+    });
+    expect(state.agents.some((agent) => agent.id === 'local-mission')).toBe(false);
+    expect(state.agents.find((agent) => agent.id === 'bc-tic')).toMatchObject({ origin: 'agent', externalId: 'bc-tic', latestRunId: 'run-tic', phase: 'EXECUTING' });
+    expect(state.activeAgentId).toBe('bc-tic');
   });
 
   it('cycles the drawer from a resolved z chord', () => {

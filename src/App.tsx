@@ -106,6 +106,7 @@ export function App() {
     void (async () => {
       try {
         let fleet: { agents?: AgentNode[]; turns?: Turn[]; pulse?: PulseEvent[]; cursorError?: string | null } | null = null;
+        let launched: { replaceId: string; id: string; name?: string; status?: string; latestRunId?: string | null; url?: string } | undefined;
         for (const request of op.requests) {
           const response = await fetch(request.path, {
             method: request.method,
@@ -118,12 +119,16 @@ export function App() {
             turns?: Turn[];
             pulse?: PulseEvent[];
             cursorError?: string | null;
+            agent?: { id?: string; name?: string; status?: string; latestRunId?: string | null; url?: string };
           };
           if (!response.ok) {
             const code = data.error?.code ? `${data.error.code} ` : '';
             throw new Error(`live ${response.status} ${code}${data.error?.message ?? ''}`.trim());
           }
           if (request.path === '/api/live/fleet') fleet = data;
+          if (request.path === '/api/live/agents' && data.agent?.id && op.replaceAgentId) {
+            launched = { replaceId: op.replaceAgentId, id: data.agent.id, name: data.agent.name, status: data.agent.status, latestRunId: data.agent.latestRunId, url: data.agent.url };
+          }
         }
         if (op.refreshAfter) {
           const response = await fetch('/api/live/fleet');
@@ -132,7 +137,7 @@ export function App() {
           fleet = data;
         }
         if (cancelled) return;
-        dispatch({ type: 'LIVE_DONE', id: op.id, ok: true, message: `${op.label} ok`, now: Date.now() });
+        dispatch({ type: 'LIVE_DONE', id: op.id, ok: true, message: `${op.label} ok`, now: Date.now(), launched });
         if (fleet?.agents && fleet.turns && fleet.pulse) {
           const note = fleet.cursorError ? `${op.label} ok · ${fleet.cursorError}` : `${op.label} ok`;
           dispatch({ type: 'APPLY_FLEET', agents: fleet.agents, turns: fleet.turns, pulse: fleet.pulse, now: Date.now(), message: note });

@@ -4,6 +4,7 @@ export interface PlannedSend {
   label: string;
   requests: LiveRequest[];
   refreshAfter: boolean;
+  replaceAgentId?: string;
 }
 
 const ACTIVE = new Set(['ACTIVE', 'CREATING', 'RUNNING', 'WAITING_FOR_BACKGROUND_WORK']);
@@ -87,13 +88,20 @@ export function planArchive(agent: AgentNode): PlannedSend | { error: string } {
   };
 }
 
-export function planCreate(prompt: string, repo: string | null): PlannedSend | { error: string } {
+export function isPlaceholder(agent: AgentNode): boolean {
+  return agent.origin !== 'agent' && agent.origin !== 'project' && agent.origin !== 'bridge';
+}
+
+export function planCreate(prompt: string, repo: string | null, replaceAgentId?: string): PlannedSend | { error: string } {
   const text = prompt.trim();
   if (!text) return { error: 'usage: :spawn <prompt>' };
+  const body: { prompt: string; repo?: string } = { prompt: text };
+  if (repo) body.repo = repo;
   return {
     label: 'launch cloud agent',
     refreshAfter: true,
-    requests: [{ method: 'POST', path: '/api/live/agents', body: { prompt: text, repo: repo ?? undefined } }],
+    replaceAgentId,
+    requests: [{ method: 'POST', path: '/api/live/agents', body }],
   };
 }
 
