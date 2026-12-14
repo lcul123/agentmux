@@ -165,6 +165,20 @@ button { background: transparent; border: 0; padding: 0; }
 .picker-list { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow: auto; }
 .picker-list li { padding: 4px 8px; }
 .picker-list li.on { background: var(--bg-2); color: var(--fg); }
+.output { padding: 8px 12px 24px; }
+.out-block { padding: 6px 0; border-bottom: 1px solid transparent; white-space: pre-wrap; }
+.out-block.focused { background: var(--bg-2); }
+.tool-line { margin: 0; color: var(--dim); }
+.tool-body { margin: 4px 0 0; color: var(--fg); overflow: auto; max-height: 240px; }
+.status-line { margin: 0; color: var(--dim); letter-spacing: 0.06em; font-size: 11px; }
+.result-card { border: 1px solid var(--line); padding: 8px 10px; margin: 8px 0; }
+.result-head { display: flex; gap: 8px; margin: 0 0 6px; }
+.result-branch { margin: 4px 0 0; color: var(--dim); word-break: break-all; }
+.result-line { color: var(--green, #9ccc65); font-size: 11px; }
+.artifact-preview { display: block; max-width: 100%; margin-top: 6px; border: 1px solid var(--line); }
+.md { white-space: pre-wrap; }
+.md-code { overflow: auto; background: var(--bg-1); padding: 6px; }
+.md-p, .md-li { display: block; }
 .pct { margin-left: auto; color: var(--dim); font-size: 11px; }
 .phase, .autonomy, .priority {
   font-size: 10px;

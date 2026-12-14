@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { loadEnv, type Plugin } from 'vite';
 import { createBridgeStore } from './bridgeStore';
-import { basicAuthHeader, readLiveEnv } from './cursorApi';
+import { fetchArtifact } from './artifacts';
+import { cursorStreamHeaders, readLiveEnv } from './cursorApi';
 import { bridgeFile, handleApi } from './handle';
 
 function readJson(req: IncomingMessage): Promise<unknown> {
@@ -21,10 +22,24 @@ function readJson(req: IncomingMessage): Promise<unknown> {
   });
 }
 
-async function pipeStream(res: ServerResponse, apiBase: string, apiKey: string, path: string): Promise<void> {
-  const upstream = await fetch(`${apiBase}${path}`, {
-    headers: { Authorization: basicAuthHeader(apiKey), Accept: 'text/event-stream' },
-  });
+async function pipeStream(req: IncomingMessage, res: ServerResponse, apiBase: string, apiKey: string, path: string): Promise<void> {
+  const lastEventId = header(req, 'last-event-id');
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  req.on('close', abort);
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${apiBase}${path}`, {
+      headers: cursorStreamHeaders(apiKey, lastEventId),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    res.statusCode = 502;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: { code: 'stream_failed', message: error instanceof Error ? error.message : 'stream failed' } }));
+    return;
+  }
   if (!upstream.ok || !upstream.body) {
     const text = await upstream.text();
     res.statusCode = upstream.status;
@@ -36,14 +51,21 @@ async function pipeStream(res: ServerResponse, apiBase: string, apiKey: string, 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  const retention = upstream.headers.get('x-cursor-stream-retention-seconds');
+  if (retention) res.setHeader('X-Cursor-Stream-Retention-Seconds', retention);
   const reader = upstream.body.getReader();
   try {
     for (;;) {
+      if (controller.signal.aborted) break;
       const chunk = await reader.read();
       if (chunk.done) break;
       res.write(Buffer.from(chunk.value));
     }
+  } catch {
+    if (!controller.signal.aborted) throw new Error('stream interrupted');
   } finally {
+    req.off('close', abort);
+    controller.abort();
     res.end();
   }
 }
@@ -69,6 +91,22 @@ function mount(middlewares: { use: (fn: (req: IncomingMessage, res: ServerRespon
     void (async () => {
       const pathname = url.split('?')[0] ?? url;
       const method = req.method ?? 'GET';
+      const artifactFile = pathname.match(/^\/api\/live\/agents\/([^/]+)\/artifacts\/file$/);
+      if (method === 'GET' && artifactFile?.[1]) {
+        const params = new URL(url, 'http://agentmux.local').searchParams;
+        const fetched = await fetchArtifact(env, decodeURIComponent(artifactFile[1]), params.get('path') ?? '', fetch);
+        if (!fetched.ok) {
+          res.statusCode = fetched.status;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: { code: 'artifact_error', message: fetched.message } }));
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader('Content-Type', fetched.file.contentType);
+        res.setHeader('Cache-Control', 'private, max-age=60');
+        res.end(Buffer.from(fetched.file.bytes));
+        return;
+      }
       const body = method === 'GET' || method === 'HEAD' ? undefined : await readJson(req);
       const result = await handleApi(method, pathname, body, { env, bridge }, header(req, 'authorization'));
       if (result.stream) {
@@ -78,7 +116,7 @@ function mount(middlewares: { use: (fn: (req: IncomingMessage, res: ServerRespon
           res.end(JSON.stringify({ error: { code: 'not_configured', message: 'CURSOR_API_KEY is not set' } }));
           return;
         }
-        await pipeStream(res, env.apiBase, env.apiKey, result.stream.path);
+        await pipeStream(req, res, env.apiBase, env.apiKey, result.stream.path);
         return;
       }
       res.statusCode = result.status;

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { fetchArtifact, isArtifactPath } from './artifacts';
 import { createBridgeStore } from './bridgeStore';
 import { basicAuthHeader } from './cursorApi';
 import { handleApi } from './handle';
@@ -174,6 +175,48 @@ describe('live proxy', () => {
     expect(calls.some((call) => call.url.includes('/installations'))).toBe(false);
     expect(JSON.stringify(created.body)).toContain('https://github.com/lcul123/tic-tac-toe');
     expect(JSON.stringify(created.body)).toContain('All repositories');
+  });
+
+  it('loads a run dossier and proxies artifact bytes without returning the presigned URL', async () => {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes('/runs?')) {
+        return jsonResponse(200, { items: [{ id: 'run-tic', agentId: 'bc-tic', status: 'FINISHED', createdAt: '2026-04-13T18:30:00.000Z' }] });
+      }
+      if (url.endsWith('/runs/run-tic')) {
+        return jsonResponse(200, {
+          id: 'run-tic',
+          status: 'FINISHED',
+          durationMs: 12357,
+          result: 'Built a browser tic-tac-toe game.',
+          git: { branches: [{ repoUrl: 'github.com/lcul123/tic-tac-toe', branch: 'cursor/tic-tac-toe-ae43', prUrl: 'https://github.com/lcul123/tic-tac-toe/pull/1' }] },
+        });
+      }
+      if (url.endsWith('/artifacts')) return jsonResponse(200, { items: [{ path: 'artifacts/board.png', sizeBytes: 12, updatedAt: '2026-04-13T18:45:00.000Z' }] });
+      if (url.includes('/artifacts/download')) return jsonResponse(200, { url: 'https://cloud-agent-artifacts.s3.us-east-1.amazonaws.com/board.png?sig=secret', expiresAt: '2026-04-13T19:00:00.000Z' });
+      if (url.includes('cloud-agent-artifacts')) return new Response(Uint8Array.from([1, 2, 3, 4]), { status: 200, headers: { 'Content-Type': 'image/png' } });
+      return jsonResponse(404, { error: { code: 'not_found', message: url } });
+    };
+    const bridge = createBridgeStore(path.join(os.tmpdir(), `agentmux-bridge-${Date.now()}-dossier.json`));
+    const dossier = await handleApi('GET', '/api/live/agents/bc-tic/dossier', undefined, { env, bridge, fetchImpl });
+    expect(dossier.status).toBe(200);
+    expect(JSON.stringify(dossier.body)).toContain('Built a browser tic-tac-toe game.');
+    expect(JSON.stringify(dossier.body)).toContain('artifacts/board.png');
+    expect(JSON.stringify(dossier.body)).not.toContain('sig=secret');
+    expect(isArtifactPath('../secrets')).toBe(false);
+    expect(isArtifactPath('artifacts/../secrets')).toBe(false);
+    const proxied = await fetchArtifact(env, 'bc-tic', 'artifacts/board.png', fetchImpl);
+    expect(proxied.ok).toBe(true);
+    if (proxied.ok) {
+      expect(proxied.file.contentType).toBe('image/png');
+      expect(Array.from(proxied.file.bytes)).toEqual([1, 2, 3, 4]);
+      expect(JSON.stringify(proxied.file)).not.toContain('sig=secret');
+    }
+    const rejected = await fetchArtifact(env, 'bc-tic', 'artifacts/../secrets', fetchImpl);
+    expect(rejected.ok).toBe(false);
+    expect(calls.some((url) => url.includes('/v1/agents/bc-tic/runs/run-tic'))).toBe(true);
   });
 });
 

@@ -7,6 +7,7 @@ import { decisionReply, directiveReply } from '../sim/respond';
 import { phaseForAgent } from '../live/normalize';
 import { isPlaceholder, planArchive, planBroadcast, planCancel, planCreate, planDecision, planSend } from '../live/plan';
 import { applyGranted, effectivePlace, filterKnownRepos, mergeRepos, parseLaunchLine, repoLabel, reposFromAgents, resolveLaunch } from '../live/target';
+import { applyStreamEvents, blocksFromTurns, branchHref, checkoutCommand, firstLine, flattenOutput, loadRuns } from '../live/transcript';
 import { quoteTurn } from '../sim/text';
 import { buildDrill, buildFreeplay } from '../sim/world';
 import { nextAutonomy, nextPriority } from '../status';
@@ -24,6 +25,7 @@ import type {
   Zoom,
   KnownRepo,
   LiveOp,
+  OutputBlock,
   RepoGroup,
   SimSnapshot,
 } from '../types';
@@ -149,6 +151,11 @@ function install(
     pinnedLaunch: prev.pinnedLaunch ?? null,
     repoPicker: null,
     repoSetup: null,
+    liveOutput: null,
+    outputCursor: 0,
+    outputFollow: true,
+    outputExpanded: [],
+    openRequest: null,
   };
 }
 
@@ -514,7 +521,29 @@ function pushUndo(edit: Edit, entry: UndoEntry): void {
   edit.set({ undoStack: [...edit.state.undoStack, entry].slice(-40) });
 }
 
+function livePane(state: AppState): boolean {
+  return state.fleetSource === 'LIVE' && state.liveOutput?.agentId === state.activeAgentId;
+}
+
+function paneBlocks(state: AppState): OutputBlock[] {
+  if (livePane(state) && state.liveOutput) return flattenOutput(state.liveOutput, state.zoom);
+  return blocksFromTurns(visibleTurns(state), agentById(state, state.activeAgentId));
+}
+
+function paneCursor(state: AppState, blocks: OutputBlock[]): number {
+  if (livePane(state)) return Math.max(0, Math.min(Math.max(blocks.length - 1, 0), state.outputCursor));
+  const index = blocks.findIndex((block) => block.turnId && block.turnId === state.focusTurnId);
+  return index < 0 ? 0 : index;
+}
+
 function moveStream(edit: Edit, delta: number): void {
+  if (livePane(edit.state)) {
+    const blocks = paneBlocks(edit.state);
+    if (blocks.length === 0) return;
+    const cursor = Math.max(0, Math.min(blocks.length - 1, paneCursor(edit.state, blocks) + delta));
+    edit.set({ outputCursor: cursor, outputFollow: cursor >= blocks.length - 1, focusTurnId: blocks[cursor]?.turnId ?? edit.state.focusTurnId });
+    return;
+  }
   const turns = visibleTurns(edit.state);
   if (turns.length === 0) return;
   let index = turns.findIndex((turn) => turn.id === edit.state.focusTurnId);
@@ -522,6 +551,55 @@ function moveStream(edit: Edit, delta: number): void {
   else index = Math.min(turns.length - 1, Math.max(0, index + delta));
   const next = turns[index];
   if (next) edit.set({ focusTurnId: next.id });
+}
+
+function jumpRun(edit: Edit, dir: 1 | -1): void {
+  const blocks = paneBlocks(edit.state);
+  if (!livePane(edit.state) || blocks.length === 0) {
+    edit.msg('no other run');
+    return;
+  }
+  const ids: string[] = [];
+  for (const block of blocks) if (!ids.includes(block.runId)) ids.push(block.runId);
+  const cursor = paneCursor(edit.state, blocks);
+  const current = blocks[cursor]?.runId;
+  const index = Math.max(0, ids.indexOf(current ?? ''));
+  const nextId = ids[index + dir];
+  if (!nextId) {
+    edit.msg(dir > 0 ? 'newest run' : 'oldest run');
+    return;
+  }
+  const blockIndex = blocks.findIndex((block) => block.runId === nextId);
+  edit.set({ outputCursor: Math.max(0, blockIndex), outputFollow: false });
+  edit.msg(`run ${nextId}`);
+}
+
+function toggleFocusedTool(edit: Edit): boolean {
+  const blocks = paneBlocks(edit.state);
+  const block = blocks[paneCursor(edit.state, blocks)];
+  if (block?.kind !== 'tool' || !block.tool) return false;
+  const id = block.tool.callId;
+  const open = edit.state.outputExpanded.includes(id);
+  edit.set({ outputExpanded: open ? edit.state.outputExpanded.filter((item) => item !== id) : [...edit.state.outputExpanded, id] });
+  edit.msg(open ? 'tool folded' : block.tool.summary);
+  return true;
+}
+
+function announceResult(state: AppState, now: number): AppState {
+  const output = state.liveOutput;
+  const newest = output?.runs[0];
+  const text = newest?.result?.text?.trim();
+  if (!output || !newest || !text || output.announcedRunId === newest.id) return state;
+  const line = firstLine(text);
+  const branch = newest.result?.branches[0];
+  const pr = newest.result?.branches.find((item) => item.prUrl)?.prUrl;
+  const agents = state.agents.map((agent) => {
+    if (agent.id !== output.agentId && agent.externalId !== output.agentId) return agent;
+    const repoUrl = agent.repoUrl || (branch?.repoUrl ? (branch.repoUrl.startsWith('http') ? branch.repoUrl : `https://${branch.repoUrl}`) : undefined);
+    return { ...agent, resultLine: line, branch: branch?.branch ?? agent.branch, prUrl: pr ?? agent.prUrl, repoUrl };
+  });
+  const pulse = [...state.pulse, { id: `pulse-result-${newest.id}`, at: now, agentId: output.agentId, kind: 'complete' as const, text: `✓ ${line}` }];
+  return { ...state, agents, pulse, pulseIndex: pulse.length - 1, liveOutput: { ...output, announcedRunId: newest.id } };
 }
 
 function moveTree(edit: Edit, dir: 1 | -1): void {
@@ -1243,6 +1321,50 @@ function runCommand(edit: Edit, raw: string): void {
   }
 }
 
+function openFocused(edit: Edit): void {
+  const blocks = paneBlocks(edit.state);
+  const block = blocks[paneCursor(edit.state, blocks)];
+  const agent = active(edit);
+  if (block?.kind === 'artifact' && block.artifactPath && agent?.externalId) {
+    edit.set({ openRequest: `/api/live/agents/${encodeURIComponent(agent.externalId)}/artifacts/file?path=${encodeURIComponent(block.artifactPath)}` });
+    edit.msg(block.artifactPath);
+    return;
+  }
+  const result = block?.result ?? [...blocks].reverse().find((item) => item.result)?.result;
+  const pr = result?.branches.find((item) => item.prUrl)?.prUrl;
+  const branch = result?.branches[0];
+  const href = pr || (branch ? branchHref(branch.repoUrl, branch.branch) : '') || agent?.prUrl || (agent?.repoUrl && agent.branch ? branchHref(agent.repoUrl, agent.branch) : '');
+  if (!href) {
+    edit.msg('nothing to open');
+    return;
+  }
+  edit.set({ openRequest: href });
+  edit.msg('opened');
+}
+
+function openDashboard(edit: Edit): void {
+  const agent = active(edit);
+  const href = agent?.dashboardUrl || (agent?.externalId ? `https://cursor.com/agents/${agent.externalId}` : '');
+  if (!href) {
+    edit.msg('no dashboard link');
+    return;
+  }
+  edit.set({ openRequest: href });
+  edit.msg('cursor.com');
+}
+
+function yankBranch(edit: Edit): void {
+  const blocks = paneBlocks(edit.state);
+  const block = blocks[paneCursor(edit.state, blocks)];
+  const result = block?.result ?? [...blocks].reverse().find((item) => item.result)?.result;
+  const branch = result?.branches.find((item) => item.branch)?.branch || active(edit)?.branch;
+  if (!branch) {
+    edit.msg('no branch to yank');
+    return;
+  }
+  edit.set({ copyRequest: checkoutCommand(branch), statusMessage: `yanked checkout ${branch}` });
+}
+
 function startDrill(edit: Edit, id: number): void {
   const built = buildDrill(id, edit.now);
   if (!built) {
@@ -1263,17 +1385,40 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
     case 'stream.up':
       moveStream(edit, -1);
       return;
-    case 'stream.top': {
-      const first = visibleTurns(edit.state)[0];
-      if (first) edit.set({ focusTurnId: first.id });
+    case 'stream.top':
+      if (livePane(edit.state)) {
+        edit.set({ outputCursor: 0, outputFollow: false });
+        return;
+      }
+      {
+        const first = visibleTurns(edit.state)[0];
+        if (first) edit.set({ focusTurnId: first.id });
+      }
       return;
-    }
-    case 'stream.bottom': {
-      const turns = visibleTurns(edit.state);
-      const last = turns[turns.length - 1];
-      if (last) edit.set({ focusTurnId: last.id });
+    case 'stream.bottom':
+      if (livePane(edit.state)) {
+        const last = Math.max(0, paneBlocks(edit.state).length - 1);
+        edit.set({ outputCursor: last, outputFollow: true });
+        return;
+      }
+      {
+        const turns = visibleTurns(edit.state);
+        const last = turns[turns.length - 1];
+        if (last) edit.set({ focusTurnId: last.id });
+      }
       return;
-    }
+    case 'stream.pageDown':
+      moveStream(edit, 8);
+      return;
+    case 'stream.pageUp':
+      moveStream(edit, -8);
+      return;
+    case 'run.next':
+      jumpRun(edit, 1);
+      return;
+    case 'run.prev':
+      jumpRun(edit, -1);
+      return;
     case 'tree.prev':
       moveTree(edit, -1);
       return;
@@ -1318,6 +1463,7 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
       jumpPulse(edit, -1);
       return;
     case 'fold.toggle':
+      if (toggleFocusedTool(edit)) return;
       if (agent) setFold(edit, !agent.folded);
       return;
     case 'fold.open':
@@ -1365,7 +1511,17 @@ function applyAction(edit: Edit, action: ActionId, args: ActionArgs | undefined)
       edit.msg('reply, then next decision');
       return;
     case 'decision.recommended':
+      if (toggleFocusedTool(edit)) return;
       pickRecommended(edit);
+      return;
+    case 'output.open':
+      openFocused(edit);
+      return;
+    case 'output.dashboard':
+      openDashboard(edit);
+      return;
+    case 'yank.branch':
+      yankBranch(edit);
       return;
     case 'decision.reject': {
       if (!turn?.decision || turn.decision.resolved || !agent) {
@@ -1793,7 +1949,10 @@ export function reducer(state: AppState, event: AppEvent): AppState {
         ...state,
         now: event.now,
         fleetSource: 'LIVE',
-        agents: event.agents,
+        agents: event.agents.map((agent) => {
+          const prev = state.agents.find((item) => item.id === agent.id);
+          return prev?.resultLine && !agent.resultLine ? { ...agent, resultLine: prev.resultLine, branch: agent.branch || prev.branch, prUrl: agent.prUrl || prev.prUrl } : agent;
+        }),
         turns: event.turns,
         pulse: event.pulse,
         pulseIndex: Math.max(0, event.pulse.length - 1),
@@ -1803,6 +1962,28 @@ export function reducer(state: AppState, event: AppEvent): AppState {
         statusMessage: event.message ?? state.statusMessage,
       };
     }
+    case 'OUTPUT_LOAD': {
+      if (state.activeAgentId !== event.agentId) return state;
+      const cached = event.cached ?? (state.liveOutput?.agentId === event.agentId ? state.liveOutput : null);
+      const output = loadRuns(event.agentId, event.runs, event.artifacts, cached);
+      const blocks = flattenOutput(output, state.zoom);
+      const same = state.liveOutput?.agentId === event.agentId;
+      const outputCursor = same && !state.outputFollow ? state.outputCursor : Math.max(0, blocks.length - 1);
+      return announceResult({ ...state, now: event.now, liveOutput: output, outputCursor, outputFollow: same ? state.outputFollow : true }, event.now);
+    }
+    case 'OUTPUT_EVENTS': {
+      if (!state.liveOutput || state.liveOutput.agentId !== event.agentId) return state;
+      const output = applyStreamEvents(state.liveOutput, event.events, event.runId);
+      const blocks = flattenOutput(output, state.zoom);
+      const outputCursor = state.outputFollow ? Math.max(0, blocks.length - 1) : state.outputCursor;
+      return announceResult({ ...state, now: event.now, liveOutput: output, outputCursor }, event.now);
+    }
+    case 'OUTPUT_EXPIRED': {
+      if (!state.liveOutput || state.liveOutput.agentId !== event.agentId) return state;
+      return { ...state, now: event.now, liveOutput: { ...state.liveOutput, expired: true }, statusMessage: 'stream expired · showing the run result' };
+    }
+    case 'CONSUME_OPEN':
+      return { ...state, openRequest: null };
     case 'LIVE_DONE': {
       if (state.pendingLive?.id !== event.id) return state;
       const replaceId = state.pendingLive.replaceAgentId;

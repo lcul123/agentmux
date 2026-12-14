@@ -48,6 +48,11 @@ export function Fleet({ state, dispatch }: { state: AppState; dispatch: Dispatch
                   <span className="pct">{row.progressLabel}</span>
                 </span>
                 <span className="ticker">{row.agent.intent}</span>
+                {row.agent.resultLine ? (
+                  <span className="result-line" data-testid="result-line">
+                    ✓ {row.agent.resultLine}
+                  </span>
+                ) : null}
                 {place ? (
                   <span className={row.collision ? 'repo-chip collision' : 'repo-chip'} data-testid="repo-chip">
                     {place}

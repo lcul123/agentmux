@@ -27,6 +27,15 @@ export function basicAuthHeader(apiKey: string): string {
   return `Basic ${Buffer.from(`${apiKey}:`).toString('base64')}`;
 }
 
+export function cursorStreamHeaders(apiKey: string, lastEventId?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: basicAuthHeader(apiKey),
+    Accept: 'text/event-stream',
+  };
+  if (lastEventId) headers['Last-Event-ID'] = lastEventId;
+  return headers;
+}
+
 export interface CursorResult {
   status: number;
   body: unknown;

@@ -1,7 +1,8 @@
-import { useEffect, useRef, type Dispatch } from 'react';
+import type { Dispatch } from 'react';
+import { blocksFromTurns, flattenOutput } from '../live/transcript';
 import { shortRepo } from '../live/target';
 import { ZOOM_LABEL } from '../status';
-import type { AppEvent, AppState, Turn } from '../types';
+import type { AppEvent, AppState, OutputBlock } from '../types';
 import {
   agentById,
   breadcrumb,
@@ -10,18 +11,24 @@ import {
   hiddenByZoom,
   visibleTurns,
 } from '../state/view';
-import { hold } from './bits';
+import { OutputPane } from './Output';
 
-export function Stream({ state, dispatch }: { state: AppState; dispatch: Dispatch<AppEvent> }) {
+function pane(state: AppState): { blocks: OutputBlock[]; cursor: number; follow: boolean; expired: boolean; agentId?: string } {
   const agent = agentById(state, state.activeAgentId);
-  const turns = visibleTurns(state);
+  const live = state.fleetSource === 'LIVE' && state.liveOutput?.agentId === state.activeAgentId ? state.liveOutput : null;
+  const blocks = live ? flattenOutput(live, state.zoom) : blocksFromTurns(visibleTurns(state), agent);
+  if (live) {
+    const cursor = blocks.length === 0 ? 0 : Math.max(0, Math.min(blocks.length - 1, state.outputCursor));
+    return { blocks, cursor, follow: state.outputFollow, expired: live.expired, agentId: agent?.externalId || agent?.id };
+  }
+  const index = blocks.findIndex((block) => block.turnId === state.focusTurnId);
+  return { blocks, cursor: index < 0 ? 0 : index, follow: false, expired: false };
+}
+
+export function Stream({ state }: { state: AppState; dispatch: Dispatch<AppEvent> }) {
+  const agent = agentById(state, state.activeAgentId);
   const hidden = hiddenByZoom(state);
-  const scroller = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    scroller.current?.querySelector('.turn.focused')?.scrollIntoView({ block: 'nearest' });
-  }, [state.focusTurnId, state.activeAgentId, state.zoom, turns.length]);
-
+  const view = pane(state);
   return (
     <section className="stream" data-testid="stream">
       {agent ? <Hud state={state} /> : null}
@@ -29,20 +36,17 @@ export function Stream({ state, dispatch }: { state: AppState; dispatch: Dispatc
         <span>
           {ZOOM_LABEL[state.zoom]} · z{state.zoom}
         </span>
-        <span data-testid="zoom">{hidden > 0 ? `${hidden} hidden · zr` : `${turns.length}`}</span>
+        <span data-testid="zoom">{hidden > 0 ? `${hidden} hidden · zr` : `${view.blocks.length}`}</span>
       </div>
-      <div className="stream-scroll" ref={scroller}>
-        {turns.length === 0 ? <p className="dim">Nothing at this zoom. zr opens the plan. z3 opens the trace.</p> : null}
-        {turns.map((turn, index) => (
-          <TurnCard
-            key={turn.id}
-            turn={turn}
-            index={index}
-            focused={turn.id === state.focusTurnId}
-            dispatch={dispatch}
-          />
-        ))}
-      </div>
+      <OutputPane
+        blocks={view.blocks}
+        cursor={view.cursor}
+        expanded={state.outputExpanded}
+        follow={view.follow}
+        expired={view.expired}
+        agentId={view.agentId}
+        turns={state.turns}
+      />
     </section>
   );
 }
@@ -99,57 +103,3 @@ function Hud({ state }: { state: AppState }) {
   );
 }
 
-function TurnCard({
-  turn,
-  index,
-  focused,
-  dispatch,
-}: {
-  turn: Turn;
-  index: number;
-  focused: boolean;
-  dispatch: Dispatch<AppEvent>;
-}) {
-  return (
-    <article
-      id={`turn-${turn.id}`}
-      className={['turn', turn.from, focused ? 'focused' : '', turn.kind].filter(Boolean).join(' ')}
-      data-testid={focused ? 'focused-turn' : undefined}
-    >
-      <button
-        type="button"
-        className="gutter"
-        onMouseDown={hold}
-        onClick={() => dispatch({ type: 'FOCUS_TURN', turnId: turn.id, now: Date.now() })}
-      >
-        {String(index + 1).padStart(2, '0')}
-      </button>
-      <div className="turn-main">
-        <div className="turn-head">
-          <span className={`kind kind-${turn.kind}`}>{turn.tag ?? turn.kind.toUpperCase()}</span>
-          <span className="turn-title">{turn.title}</span>
-          <span className="dim">z{turn.level}</span>
-        </div>
-        <pre className="turn-body">{turn.body}</pre>
-        {turn.decision && !turn.decision.resolved ? (
-          <div className="options">
-            <p>{turn.decision.prompt}</p>
-            {turn.decision.options.map((option) => (
-              <div key={option.key} className={option.recommended ? 'opt rec' : 'opt'}>
-                <kbd>{option.key}</kbd>
-                <span>
-                  <b>{option.title}</b> {option.detail}
-                  {option.recommended ? <em> recommended · yd</em> : null}
-                </span>
-              </div>
-            ))}
-            <p className="dim">1 2 3 choose · yd or Enter recommended · n your own direction</p>
-          </div>
-        ) : null}
-        {turn.decision?.resolved ? (
-          <p className="locked">locked · {turn.decision.resolved.title}</p>
-        ) : null}
-      </div>
-    </article>
-  );
-}

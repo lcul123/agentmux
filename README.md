@@ -61,6 +61,8 @@ A launch picks a repository in this order: an inline target, a repo pinned with 
 
 `:repo new <name> [--private|--public] [--launch <prompt>]` creates the repo with a README so `main` exists. Without `GITHUB_TOKEN` it shows the setup guide. A token you can create cannot add the repo to the Cursor GitHub App: `GET /user/installations` only accepts a GitHub App user-access token, which only that app can issue, so the grant stays a manual step.
 
+The focused agent's output stays in the center pane. Assistant text streams in as markdown. Tool calls stay on one line until `za` or Enter expands them. `j`/`k` move a line, `Ctrl-d`/`Ctrl-u` page, and `gg`/`G` jump to the top or the live tail. The tail follows new text until you scroll up. `[r` and `]r` move between runs. When a run finishes, the pane shows the final summary, duration, pushed branch, pull request, and artifacts. Images preview inline. `go` opens the focused artifact or pull request. `gO` opens the agent on cursor.com. `yb` copies `git fetch && git checkout <branch>`. The stream resumes after a reload with `Last-Event-ID`. If Cursor's stream retention has expired, the pane falls back to the run's `result` text. Only the focused agent keeps a stream open.
+
 `fm` opens `:spawn` with the same syntax. A failed launch stays on the statusline as `live <status> <code> <message>` and does not add a local placeholder. If a placeholder is already focused, `i` and Enter launch it with that text as the first prompt and bind the returned agent id. `i`, `a`, `o`, `r`, `pp`, `ba`, and `bs` send real follow-ups, steers, or project chats. `x` cancels the latest run. `X` archives the agent. `z1` / `z2` / `z3` are the latest summary, run history plus conversation, and the raw API record. Failures show the HTTP status and the API `error.code` / `error.message` on the statusline.
 
 ## Grok Bot Webhook Bridge
@@ -115,12 +117,18 @@ Zoom is vim-shaped: `z1` signal, `z2` reasoning, `z3` trace. `zr` zooms in. `zm`
 
 | Keys | Action |
 | --- | --- |
-| `j` `k` | Move through the stream at this zoom |
 | `J` `K`, `H` `L` | Move through the visible fleet tree |
-| `gg` `G` | Top / latest signal |
+| `j` `k` | Next / previous line of the output |
+| `Ctrl-d` `Ctrl-u` | Page the output |
+| `gg` `G` | Top of the output / live tail |
+| `[r` `]r` | Previous / next run |
+| `za` `Enter` | Expand or fold the focused tool call. Otherwise `za` folds sub-agents and Enter takes the recommended decision |
+| `go` | Open the focused artifact, or the pull request / branch |
+| `gO` | Open the agent on cursor.com |
+| `yb` | Copy `git fetch && git checkout <branch>` |
 | `1`–`9` | Jump to that top-level mission, unless a decision card is focused |
 | `gp` `gc` | Parent / first child |
-| `zo` `zc` `za` | Expand, collapse, toggle sub-agents |
+| `zo` `zc` | Expand or collapse sub-agents |
 | `Space` `Tab` `]n` | Next decision, expanding a folded parent |
 | `i` `a` `o` | Direct, respond to the card, or respond and jump to the next decision |
 | `1` `2` `3` | Choose that option on the focused decision |

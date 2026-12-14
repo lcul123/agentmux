@@ -16,10 +16,17 @@ const S = ['SELECT'] as const;
 const slots = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 
 export const BINDINGS: Binding[] = [
-  bind(['j'], 'stream.down', 'next signal', [...N], 'Motions'),
-  bind(['k'], 'stream.up', 'previous signal', [...N], 'Motions'),
+  bind(['j'], 'stream.down', 'next line', [...N], 'Motions'),
+  bind(['k'], 'stream.up', 'previous line', [...N], 'Motions'),
   bind(['g', 'g'], 'stream.top', 'top of stream', [...N], 'Motions'),
   bind(['G'], 'stream.bottom', 'latest signal', [...N], 'Motions'),
+  bind(['<C-d>'], 'stream.pageDown', 'page output down', [...N], 'Motions'),
+  bind(['<C-u>'], 'stream.pageUp', 'page output up', [...N], 'Motions'),
+  bind([']', 'r'], 'run.next', 'next run', [...N], 'Motions'),
+  bind(['[', 'r'], 'run.prev', 'previous run', [...N], 'Motions'),
+  bind(['g', 'o'], 'output.open', 'open artifact or PR', [...N], 'Motions'),
+  bind(['g', 'O'], 'output.dashboard', 'open on cursor.com', [...N], 'Motions'),
+  bind(['y', 'b'], 'yank.branch', 'yank checkout command', [...N], 'Motions'),
   bind(['/'], 'search.open', 'search stream', [...N], 'Motions'),
 
   bind(['J'], 'tree.next', 'next in fleet', [...N], 'Fleet'),
@@ -44,7 +51,7 @@ export const BINDINGS: Binding[] = [
   bind(['[', 'e'], 'pulse.prev', 'previous pulse event', [...N], 'Fleet'),
   bind(['g', 'r'], 'group.cycle', 'group repo, mission, or flat', [...N], 'Fleet'),
   bind(['<C-r>'], 'repo.pick', 'pick a repo or branch', [...N], 'Fleet'),
-  bind(['z', 'a'], 'fold.toggle', 'toggle sub-agents', [...N], 'Fleet'),
+  bind(['z', 'a'], 'fold.toggle', 'expand tool or fold sub-agents', [...N], 'Fleet'),
   bind(['z', 'o'], 'fold.open', 'expand sub-agents', [...N], 'Fleet'),
   bind(['z', 'c'], 'fold.close', 'collapse sub-agents', [...N], 'Fleet'),
 

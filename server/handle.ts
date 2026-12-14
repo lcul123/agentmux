@@ -190,6 +190,23 @@ export async function handleApi(method: string, pathname: string, body: unknown,
     return { status: 200, body: { ...fleet, cursorError: cursorError ?? null, configured: Boolean(env.apiKey) } };
   }
 
+  const dossier = path.match(/^\/api\/live\/agents\/([^/]+)\/dossier$/);
+  if (dossier?.[1] && method === 'GET') {
+    const id = decodeURIComponent(dossier[1]);
+    const listed = await cursorRequest(env, `/v1/agents/${encodeURIComponent(id)}/runs?limit=20`, {}, fetchImpl);
+    if (listed.status >= 400) return { status: listed.status, body: listed.body };
+    const items = ((listed.body as { items?: CursorRun[] }).items ?? []).slice(0, 8);
+    const runsFull = await Promise.all(
+      items.map(async (item) => {
+        const full = await cursorRequest(env, `/v1/agents/${encodeURIComponent(id)}/runs/${encodeURIComponent(item.id)}`, {}, fetchImpl);
+        return full.status < 400 && full.body && typeof full.body === 'object' ? (full.body as CursorRun) : item;
+      }),
+    );
+    const artifacts = await cursorRequest(env, `/v1/agents/${encodeURIComponent(id)}/artifacts`, {}, fetchImpl);
+    const artifactItems = artifacts.status < 400 ? ((artifacts.body as { items?: { path?: string; sizeBytes?: number; updatedAt?: string }[] }).items ?? []) : [];
+    return { status: 200, body: { runs: runsFull, artifacts: artifactItems } };
+  }
+
   const runs = path.match(/^\/api\/live\/agents\/([^/]+)\/runs$/);
   if (runs?.[1] && method === 'GET') {
     const id = decodeURIComponent(runs[1]);

@@ -2,6 +2,7 @@ import { useEffect, useReducer, useRef } from 'react';
 import { normalizeKey } from './keyboard';
 import { createInitialState, reducer } from './state/reduce';
 import { mapLiveError } from './live/target';
+import { useAgentOutput } from './live/useOutput';
 import type { AgentNode, KnownRepo, PulseEvent, Turn } from './types';
 import { needsDecision } from './state/view';
 import { CommandBar, DrillBar, Overlays, Statusline, WhichKey } from './components/Chrome';
@@ -15,6 +16,14 @@ export function App() {
   const [state, dispatch] = useReducer(reducer, Date.now(), createInitialState);
   const stateRef = useRef(state);
   stateRef.current = state;
+  useAgentOutput(state, dispatch);
+
+  useEffect(() => {
+    if (!state.openRequest) return;
+    const url = state.openRequest;
+    if (url.startsWith('/') || url.startsWith('https://') || url.startsWith('http://')) window.open(url, '_blank', 'noopener,noreferrer');
+    dispatch({ type: 'CONSUME_OPEN' });
+  }, [state.openRequest]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {

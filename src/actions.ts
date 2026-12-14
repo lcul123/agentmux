@@ -56,6 +56,13 @@ export const ACTION_IDS = [
   'fleet.refresh',
   'group.cycle',
   'repo.pick',
+  'stream.pageDown',
+  'stream.pageUp',
+  'run.next',
+  'run.prev',
+  'output.open',
+  'output.dashboard',
+  'yank.branch',
 ] as const;
 
 export type ActionId = (typeof ACTION_IDS)[number];

@@ -89,6 +89,66 @@ export interface AgentNode {
   prUrl?: string;
   workOnCurrentBranch?: boolean;
   apiStatus?: string;
+  resultLine?: string;
+}
+
+export interface GitBranchRef {
+  repoUrl: string;
+  branch?: string;
+  prUrl?: string;
+}
+
+export interface ResultCard {
+  runId: string;
+  status: string;
+  text: string;
+  durationMs?: number;
+  branches: GitBranchRef[];
+}
+
+export interface ArtifactItem {
+  path: string;
+  sizeBytes?: number;
+  updatedAt?: string;
+}
+
+export interface ToolView {
+  callId: string;
+  name: string;
+  status: 'running' | 'completed';
+  summary: string;
+  args?: unknown;
+  result?: unknown;
+  truncated?: { args?: true; result?: true };
+}
+
+export interface OutputBlock {
+  id: string;
+  runId: string;
+  kind: 'assistant' | 'tool' | 'status' | 'thinking' | 'decision' | 'result' | 'artifact';
+  text: string;
+  turnId?: string;
+  tool?: ToolView;
+  result?: ResultCard;
+  artifactPath?: string;
+}
+
+export interface OutputRun {
+  id: string;
+  status: string;
+  createdAt?: string;
+  durationMs?: number;
+  blocks: OutputBlock[];
+  result?: ResultCard;
+}
+
+export interface LiveOutput {
+  agentId: string;
+  runs: OutputRun[];
+  artifacts: ArtifactItem[];
+  lastEventId?: string;
+  expired: boolean;
+  announcedRunId?: string;
 }
 
 export interface KnownRepo {
@@ -348,6 +408,11 @@ export interface AppState {
   pinnedLaunch: LaunchTarget | null;
   repoPicker: RepoPicker | null;
   repoSetup: string | null;
+  liveOutput: LiveOutput | null;
+  outputCursor: number;
+  outputFollow: boolean;
+  outputExpanded: string[];
+  openRequest: string | null;
 }
 
 export interface LiveRequest {
@@ -421,4 +486,8 @@ export type AppEvent =
       repoSetup?: string | null;
       created?: KnownRepo | null;
       launchAfter?: string | null;
-    };
+    }
+  | { type: 'OUTPUT_LOAD'; agentId: string; runs: import('./live/types').CursorRun[]; artifacts: ArtifactItem[]; cached: LiveOutput | null; now: number }
+  | { type: 'OUTPUT_EVENTS'; agentId: string; runId?: string; events: import('./live/sse').StreamEvent[]; now: number }
+  | { type: 'OUTPUT_EXPIRED'; agentId: string; now: number }
+  | { type: 'CONSUME_OPEN' };
